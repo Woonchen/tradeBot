@@ -72,8 +72,8 @@ async def client(env):  # noqa: F811
     return TestClient(app), sf
 
 
-def body(name, symbol="BTCUSDT", market="futures", enabled=True):
-    return {"name": name, "strategy": "ema_cross", "symbol": symbol, "market": market, "interval": "15m",
+def body(name, symbol="BTCUSDT", market="futures", enabled=True, symbols=None):
+    return {"name": name, "strategy": "ema_cross", "symbols": symbols or [symbol], "market": market, "interval": "15m",
             "params": {}, "enabled": enabled}
 
 
@@ -90,12 +90,34 @@ async def test_only_one_enabled_strategy_per_symbol(client):
     assert c.put("/api/strategies/2", json=body("b")).status_code == 200  # 原本的停用後就可以
 
 
+async def test_one_strategy_runs_on_several_coins(client):
+    c, sf = client
+    d = c.post("/api/strategies", json=body("trend", symbols=["btcusdt", "ETHUSDT.P", "BTCUSDT"])).json()
+    assert d["symbols"] == ["BTCUSDT", "ETHUSDT"]  # 統一寫法、去掉重複
+    r = c.post("/api/strategies", json=body("other", symbols=["SOLUSDT", "ETHUSDT"]))
+    assert r.status_code == 409 and "ETHUSDT" in r.json()["detail"]  # 任何一個幣重疊都擋
+    assert c.post("/api/strategies", json=body("other", symbols=["SOLUSDT"])).status_code == 200
+
+    async with sf() as s:
+        cfg = await s.get(StrategyConfig, d["id"])
+        cfg.set_state("BTCUSDT", target="long", bar_time=1)
+        cfg.set_state("ETHUSDT", target="flat", bar_time=1)
+        await s.commit()
+    # 加一個幣、拿掉一個幣：其他幣的判斷保留
+    d = c.put(f"/api/strategies/{d['id']}", json=body("trend", symbols=["BTCUSDT", "XRPUSDT"])).json()
+    assert d["symbols"] == ["BTCUSDT", "XRPUSDT"] and set(d["states"]) == {"BTCUSDT"}
+    assert d["states"]["BTCUSDT"]["target"] == "long"
+    # 改參數：全部重新觀察
+    d = c.put(f"/api/strategies/{d['id']}", json={**body("trend", symbols=["BTCUSDT"]), "interval": "1h"}).json()
+    assert d["states"] == {}
+
+
 async def test_performance_endpoint(client):
     c, sf = client
     async with sf() as s:
-        s.add(StrategyConfig(id=1, name="renamed", strategy="ema_cross", symbol="BTCUSDT", market="futures",
+        s.add(StrategyConfig(id=1, name="renamed", strategy="ema_cross", symbols=["BTCUSDT"], market="futures",
                              interval="15m", params={}, enabled=True))
-        s.add(StrategyConfig(id=2, name="idle", strategy="ema_cross", symbol="ETHUSDT", market="futures",
+        s.add(StrategyConfig(id=2, name="idle", strategy="ema_cross", symbols=["ETHUSDT"], market="futures",
                              interval="15m", params={}, enabled=True))
         s.add_all([sig(1, "strategy", 1, "old name"), sig(2, "strategy", 1), sig(3, "manual"),
                    sig(4, "strategy", 99, "刪掉的策略")])
@@ -131,11 +153,11 @@ async def test_turning_on_enter_on_enable_restarts_observation(client):
     c.post("/api/strategies", json=body("a"))
     async with sf() as s:
         cfg = await s.get(StrategyConfig, 1)
-        cfg.last_target, cfg.last_bar_time = "long", 123  # 已經在觀察、記下判斷
+        cfg.set_state("BTCUSDT", target="long", bar_time=123)  # 已經在觀察、記下判斷
         await s.commit()
     d = c.put("/api/strategies/1", json={**body("a"), "enter_on_enable": True}).json()
     assert d["enter_on_enable"] is True
-    assert d["last_target"] is None  # 重新開始：下一次判斷就會照目前判斷進場
+    assert d["states"] == {}  # 重新開始：下一次判斷就會照目前判斷進場
     d = c.put("/api/strategies/1", json={**body("a"), "enabled": False, "enter_on_enable": True}).json()
     assert d["enter_on_enable"] is True  # 停用時設定保留
 
@@ -211,7 +233,7 @@ async def test_positions_api_shows_net_and_owner(client, env):  # noqa: F811
     app.include_router(portfolio.router)
     app.dependency_overrides.update({require_user: lambda: "admin", get_executor: lambda: env[0], get_session: session})
     async with sf() as s:
-        s.add(StrategyConfig(id=6, name="BTC 日線 SMA50", strategy="rules", symbol="BTCUSDT", market="spot",
+        s.add(StrategyConfig(id=6, name="BTC 日線 SMA50", strategy="rules", symbols=["BTCUSDT"], market="spot",
                              interval="1d", params={}, enabled=True))
         s.add(sig(1, "strategy", 6, "舊名稱"))
         s.add(Position(id=1, symbol="BTC/USDT:USDT", market="futures", side="long", qty=1, entry_price=100,
@@ -244,7 +266,7 @@ async def test_strategy_order_rules_override_settings_page(client, env):  # noqa
         r = order_rules(bot, cfg)
         assert (r.size_mode, r.size_value, r.leverage, r.stop_loss_pct) == ("fixed", 300, 3, 4)
         assert r.take_profit_pct == bot.take_profit_pct and r.margin_mode == bot.margin_mode  # 沒填的用設定頁
-        cfg.last_target = "long"
+        cfg.set_state("BTCUSDT", target="long")
         await s.commit()
 
     # 實際下單：策略訊號用策略的金額與槓桿（價格 100、保證金 300 × 3 倍 = 9 顆），停損 4%
@@ -257,4 +279,4 @@ async def test_strategy_order_rules_override_settings_page(client, env):  # noqa
 
     # 只改金額：不重新開始觀察（判斷保留）
     d2 = c.put(f"/api/strategies/{d['id']}", json={**body_, "size_value": 500}).json()
-    assert d2["size_value"] == 500 and d2["last_target"] == "long"
+    assert d2["size_value"] == 500 and d2["states"]["BTCUSDT"]["target"] == "long"

@@ -92,11 +92,11 @@ async def test_breaker_lowers_leverage_once_then_disables(env):  # noqa: F811
     async with sf() as s:
         bot = await s.get(BotSettings, 1)
         bot.max_drawdown_pct, bot.breaker_fallback_leverage, bot.leverage = 20, 2, 5
-        s.add(StrategyConfig(name="a", strategy="ma_trend", symbol="BTCUSDT", market="futures", interval="4h",
+        s.add(StrategyConfig(name="a", strategy="ma_trend", symbols=["BTCUSDT"], market="futures", interval="4h",
                              params={}, enabled=True, leverage=5))
-        s.add(StrategyConfig(name="b", strategy="ma_trend", symbol="ETHUSDT", market="futures", interval="4h",
+        s.add(StrategyConfig(name="b", strategy="ma_trend", symbols=["ETHUSDT"], market="futures", interval="4h",
                              params={}, enabled=True, leverage=1))  # 本來就比較低：不動
-        s.add(StrategyConfig(name="c", strategy="ma_trend", symbol="SOLUSDT", market="futures", interval="4h",
+        s.add(StrategyConfig(name="c", strategy="ma_trend", symbols=["SOLUSDT"], market="futures", interval="4h",
                              params={}, enabled=True))  # 沒自訂：用設定頁的槓桿
         await s.commit()
 

@@ -1,11 +1,11 @@
-"""加碼：實際下單（執行器）、策略執行（判斷何時加碼）、影子模式。"""
+"""加碼：實際下單（執行器）、策略執行（判斷何時加碼）。"""
 
 import time
 
 import pytest
 from sqlalchemy import select
 
-from app.models import BotSettings, Position, ShadowTrade, Signal, StrategyConfig, Trade
+from app.models import BotSettings, Position, Signal, StrategyConfig, Trade
 from app.strategies import INTERVAL_SECONDS, Candle
 from app.workers.strategy_runner import StrategyRunner
 
@@ -19,7 +19,7 @@ async def open_pos(sf):
 
 async def strategy_cfg(sf, **kw):
     async with sf() as s:
-        cfg = StrategyConfig(name="t", strategy="ema_cross", symbol="BTCUSDT", market="futures", interval="1h", params={},
+        cfg = StrategyConfig(name="t", strategy="ema_cross", symbols=["BTCUSDT"], market="futures", interval="1h", params={},
                              enabled=True, size_mode="fixed", size_value=100, leverage=2,
                              pyramid_atr=1.0, pyramid_max=2, pyramid_frac=0.5, **kw)
         s.add(cfg)
@@ -129,22 +129,3 @@ async def test_runner_adds_when_price_moves_k_atr(env, monkeypatch):  # noqa: F8
     await run(ex, source="manual", ticker="BTCUSDT", market="futures", action="long", target="long")
     await step(140)
     assert (await open_pos(sf)).adds == 0
-
-
-async def test_shadow_adds_and_recomputes_stop(env, monkeypatch):  # noqa: F811
-    ex, sf, ad = env
-    state = {"prices": [100.0] * 30, "target": "long"}
-    scripted(monkeypatch, state)
-    cid = await strategy_cfg(sf, enter_on_enable=True, mode="shadow", stop_loss_pct=5)
-    runner = StrategyRunner(ex)
-    await runner.evaluate(cid)
-    for p in (101, 104, 108):
-        state["prices"] = state["prices"][1:] + [p]
-        state["bars"] = state.get("bars", 0) + 1
-        await runner.evaluate(cid)
-    async with sf() as s:
-        t = await s.scalar(select(ShadowTrade))
-    assert t.adds == 2 and t.last_fill_price == 108 and t.exit_time is None
-    assert t.entry_price == pytest.approx((100 * 2 + 104 * (100 / 104) + 108 * (100 / 108)) / (2 + 100 / 104 + 100 / 108))
-    assert t.stop_price == pytest.approx(t.entry_price * 0.95)  # 以平均成本重算
-    assert ad["futures"].orders == []  # 影子模式不下單

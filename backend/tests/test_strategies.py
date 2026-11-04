@@ -136,7 +136,7 @@ async def test_runner_only_trades_on_change(env, monkeypatch):  # noqa: F811
     monkeypatch.setattr("app.workers.strategy_runner.build_strategy", lambda k, p: Scripted())
 
     async with sf() as s:
-        s.add(StrategyConfig(name="t", strategy="ema_cross", symbol="BTCUSDT", market="futures",
+        s.add(StrategyConfig(name="t", strategy="ema_cross", symbols=["BTCUSDT"], market="futures",
                              interval="1h", params={}, enabled=True))
         await s.commit()
     runner = StrategyRunner(ex)
@@ -161,7 +161,53 @@ async def test_runner_only_trades_on_change(env, monkeypatch):  # noqa: F811
         sigs = (await s.scalars(select(Signal).order_by(Signal.id))).all()
         cfg = await s.get(StrategyConfig, 1)
     assert [(x.source, x.target, x.status) for x in sigs] == [("strategy", "short", "executed"), ("strategy", "flat", "executed")]
-    assert cfg.last_target == "flat" and cfg.last_error is None
+    assert cfg.target("BTCUSDT") == "flat" and cfg.last_error is None
+
+
+async def test_runner_judges_each_coin_separately(env, monkeypatch):  # noqa: F811
+    """一個策略套用到好幾個幣：每個幣各自判斷、各自下單；某個幣出錯不影響其他幣。"""
+    ex, sf, ad = env
+    sec = INTERVAL_SECONDS["1h"]
+    now_bar = int(time.time()) // sec * sec
+    state = {"bars": 3, "BTC/USDT:USDT": "flat", "ETH/USDT:USDT": "flat"}
+
+    async def fake_fetch(adapter, symbol, interval, bars):
+        price = 1 if symbol.startswith("BTC") else 2  # 讓策略知道現在判斷的是哪個幣
+        return [Candle(now_bar - 1000 * sec + i * sec, price, price, price, price, 1) for i in range(state["bars"])]
+
+    class Scripted:
+        warmup = 10
+
+        def targets(self, candles):
+            return [state["BTC/USDT:USDT" if candles[-1].close == 1 else "ETH/USDT:USDT"]] * len(candles)
+
+    monkeypatch.setattr("app.workers.strategy_runner.fetch_candles", fake_fetch)
+    monkeypatch.setattr("app.workers.strategy_runner.build_strategy", lambda k, p: Scripted())
+    async with sf() as s:
+        s.add(StrategyConfig(name="trend", strategy="ema_cross", symbols=["BTCUSDT", "DOGEUSDT", "ETHUSDT"],
+                             market="futures", interval="1h", params={}, enabled=True))
+        await s.commit()
+    runner = StrategyRunner(ex)
+
+    async def step(**targets):
+        state.update(targets)
+        state["bars"] += 1
+        await runner.evaluate(1)
+        while not ex.queue.empty():
+            await ex.process(await ex.queue.get())
+
+    await step()  # 第一次：每個幣都只記下判斷
+    await step(**{"BTC/USDT:USDT": "long"})
+    await step(**{"ETH/USDT:USDT": "short"})
+    async with sf() as s:
+        sigs = (await s.scalars(select(Signal).order_by(Signal.id))).all()
+        cfg = await s.get(StrategyConfig, 1)
+    assert [(x.ticker, x.target, x.status) for x in sigs] == [("BTCUSDT", "long", "executed"), ("ETHUSDT", "short", "executed")]
+    assert all(x.raw_payload["strategy_id"] == 1 for x in sigs)
+    assert (cfg.target("BTCUSDT"), cfg.target("ETHUSDT")) == ("long", "short")
+    assert cfg.target("DOGEUSDT") is None and cfg.state("DOGEUSDT")["error"]  # 找不到交易對：只有這個幣出錯
+    assert cfg.last_error.startswith("DOGEUSDT")
+    assert {(c, t) for c, t in runner.checks} <= {(1, "BTCUSDT"), (1, "ETHUSDT")}
 
 
 async def test_runner_skips_flat_without_position(env, monkeypatch):  # noqa: F811
@@ -185,7 +231,7 @@ async def test_runner_skips_flat_without_position(env, monkeypatch):  # noqa: F8
     monkeypatch.setattr("app.workers.strategy_runner.fetch_candles", fake_fetch)
     monkeypatch.setattr("app.workers.strategy_runner.build_strategy", lambda k, p: Scripted())
     async with sf() as s:
-        s.add(StrategyConfig(name="t", strategy="ema_cross", symbol="BTCUSDT", market="futures",
+        s.add(StrategyConfig(name="t", strategy="ema_cross", symbols=["BTCUSDT"], market="futures",
                              interval="1h", params={}, enabled=True))
         await s.commit()
     runner = StrategyRunner(ex)
@@ -197,7 +243,7 @@ async def test_runner_skips_flat_without_position(env, monkeypatch):  # noqa: F8
         sigs = (await s.scalars(select(Signal).order_by(Signal.id))).all()
         cfg = await s.get(StrategyConfig, 1)
     assert [(x.target, x.status) for x in sigs] == [("short", "executed")]
-    assert cfg.last_target == "short"
+    assert cfg.target("BTCUSDT") == "short"
 
 
 async def test_runner_spot_maps_short_to_flat(env, monkeypatch):  # noqa: F811
@@ -220,7 +266,7 @@ async def test_runner_spot_maps_short_to_flat(env, monkeypatch):  # noqa: F811
     monkeypatch.setattr("app.workers.strategy_runner.fetch_candles", fake_fetch)
     monkeypatch.setattr("app.workers.strategy_runner.build_strategy", lambda k, p: Scripted())
     async with sf() as s:
-        s.add(StrategyConfig(name="spot", strategy="ema_cross", symbol="BTCUSDT", market="spot",
+        s.add(StrategyConfig(name="spot", strategy="ema_cross", symbols=["BTCUSDT"], market="spot",
                              interval="1h", params={}, enabled=True))
         await s.commit()
     runner = StrategyRunner(ex)
@@ -406,9 +452,9 @@ async def test_runner_enter_on_enable_follows_current_judgment(env, monkeypatch)
 
     async with sf() as s:
         s.add_all([
-            StrategyConfig(id=1, name="follow", strategy="x", symbol="BTCUSDT", market="futures", interval="1h",
+            StrategyConfig(id=1, name="follow", strategy="x", symbols=["BTCUSDT"], market="futures", interval="1h",
                            params={}, enabled=True, enter_on_enable=True),
-            StrategyConfig(id=2, name="flat-start", strategy="x", symbol="BTCUSDT", market="spot", interval="1h",
+            StrategyConfig(id=2, name="flat-start", strategy="x", symbols=["BTCUSDT"], market="spot", interval="1h",
                            params={}, enabled=True, enter_on_enable=True),
         ])
         await s.commit()
@@ -419,7 +465,7 @@ async def test_runner_enter_on_enable_follows_current_judgment(env, monkeypatch)
 
     # 重新啟用（判斷重設）但已經有同方向部位：不重複下單
     async with sf() as s:
-        (await s.get(StrategyConfig, 1)).last_target = None
+        (await s.get(StrategyConfig, 1)).states = {}
         await s.commit()
     await first_eval(1, "long")
     assert [o[0] for o in ad["futures"].orders] == ["buy"]
@@ -564,14 +610,14 @@ def test_update_log_lists_changed_fields():
     from app.api.strategies import StrategyBody, describe_changes
     from app.models import StrategyConfig
 
-    base = dict(name="BTC 日線", strategy="ma_trend", symbol="BTCUSDT", market="spot", interval="1d",
-                params={"length": 50}, enabled=True, enter_on_enable=False, mode="live",
+    base = dict(name="BTC 日線", strategy="ma_trend", symbols=["BTCUSDT"], market="spot", interval="1d",
+                params={"length": 50}, enabled=True, enter_on_enable=False,
                 size_mode="percent", size_value=50.0, leverage=None, stop_loss_pct=0.0, take_profit_pct=None)
     cfg = StrategyConfig(**base)
     assert describe_changes(cfg, StrategyBody(**base)) == []
     body = StrategyBody(**base | {"market": "futures", "leverage": 2, "params": {"length": 60}, "size_value": 550,
-                                  "size_mode": "fixed", "symbol": "btcusdt", "stop_loss_pct": 5})
+                                  "size_mode": "fixed", "symbols": ["btcusdt", "ETHUSDT"], "stop_loss_pct": 5})
     assert describe_changes(cfg, body) == [
-        "市場 現貨 → 合約", "參數已修改", "金額方式 可用資金 % → 固定金額", "金額 50 → 550",
+        "幣種 BTC → BTC、ETH", "市場 現貨 → 合約", "參數已修改", "金額方式 可用資金 % → 固定金額", "金額 50 → 550",
         "槓桿 照設定頁 → 2 倍", "停損 0% → 5%",
     ]

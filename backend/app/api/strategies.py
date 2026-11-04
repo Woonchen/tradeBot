@@ -2,17 +2,16 @@ import asyncio
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import delete, select
+from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_session
 from ..engine.executor import Executor
 from ..engine.risk import ORDER_FIELDS, load_bot_settings, order_rules
 from ..exchange.base import UnknownSymbol, normalize_ticker
-from ..engine import shadow
-from ..engine.performance import OwnerStats, RoundTrip, attribute, names_from_signals, owner_label
-from ..models import Position, ShadowTrade, Signal, StrategyConfig, Trade, utcnow
+from ..engine.performance import OwnerStats, attribute, names_from_signals, owner_label
+from ..models import Position, Signal, StrategyConfig, Trade, utcnow
 from ..strategies import INTERVAL_SECONDS, REGISTRY, build_strategy
 from ..strategies.backtest import run_backtest
 from ..strategies.portfolio import Leg, run_portfolio
@@ -49,19 +48,30 @@ class PyramidFields(BaseModel):
 class StrategyBody(PyramidFields):
     name: str = Field(min_length=1, max_length=64)
     strategy: str
-    symbol: str = Field(min_length=2, max_length=40)
+    symbols: list[str] = Field(min_length=1, max_length=50)  # 套用到哪些幣，每個幣各自判斷、各自持倉
     market: Literal["spot", "futures"]
     interval: str
     params: dict = {}
     enabled: bool = False
     enter_on_enable: bool = False  # 啟用後第一次判斷就照目前判斷進場
-    mode: Literal["live", "shadow"] = "live"  # shadow：影子模式，只記錄虛擬交易、不下單
     # 這個策略自己的下單規則；None = 沿用「設定」頁（限制跟設定頁一樣）
     size_mode: Literal["fixed", "percent", "equity"] | None = None
     size_value: float | None = Field(None, gt=0)
     leverage: int | None = Field(None, ge=1, le=125)
     stop_loss_pct: float | None = Field(None, ge=0, lt=100)
     take_profit_pct: float | None = Field(None, ge=0, le=1000)
+
+    @field_validator("symbols")
+    @classmethod
+    def _tickers(cls, v: list[str]) -> list[str]:
+        out = []
+        for raw in v:
+            t = normalize_ticker(raw)
+            if not 2 <= len(t) <= 40:
+                raise ValueError(f"交易對格式不對：{raw}")
+            if t not in out:  # 重複的只留一個，順序照輸入
+                out.append(t)
+        return out
 
 
 class BacktestBody(PyramidFields):
@@ -82,36 +92,49 @@ class BacktestBody(PyramidFields):
     take_profit_pct: float | None = Field(None, ge=0, le=1000)
 
 
-async def _validate(body: StrategyBody | BacktestBody, ex: Executor) -> str:
+async def _check_settings(body: StrategyBody | BacktestBody) -> None:
     if body.interval not in INTERVAL_SECONDS:
         raise HTTPException(422, f"週期必須是 {list(INTERVAL_SECONDS)} 之一")
     try:
         build_strategy(body.strategy, body.params)
     except ValueError as e:
         raise HTTPException(422, str(e))
+
+
+async def _resolve(ex: Executor, market: str, ticker: str) -> str:
     try:
-        return await ex.market_data[body.market].resolve_symbol(body.symbol)
+        return await ex.market_data[market].resolve_symbol(ticker)
     except UnknownSymbol:
-        raise HTTPException(422, f"找不到交易對 {body.symbol}（{body.market}）")
+        raise HTTPException(422, f"找不到交易對 {ticker}（{market}）")
+
+
+async def _validate(body: BacktestBody, ex: Executor) -> str:
+    await _check_settings(body)
+    return await _resolve(ex, body.market, body.symbol)
+
+
+async def _validate_config(body: StrategyBody, ex: Executor) -> None:
+    await _check_settings(body)
+    for t in body.symbols:
+        await _resolve(ex, body.market, t)
 
 
 async def _check_one_per_symbol(s: AsyncSession, body: StrategyBody, config_id: int | None = None):
-    """同一個交易對（同一個市場）同時只能啟用一個策略。
+    """同一個交易對（同一個市場）同時只能有一個啟用中的策略。
 
     機器人每個交易對只有一個部位，兩個策略會共用它、互相平倉，回測和實際結果都會失真。
     """
-    if not body.enabled or body.mode != "live":  # 影子模式不下單，不會搶部位
+    if not body.enabled:
         return
-    want = normalize_ticker(body.symbol)
-    q = select(StrategyConfig).where(
-        StrategyConfig.enabled.is_(True), StrategyConfig.market == body.market, StrategyConfig.mode == "live",
-    )
+    q = select(StrategyConfig).where(StrategyConfig.enabled.is_(True), StrategyConfig.market == body.market)
     for other in (await s.scalars(q)).all():
-        if other.id != config_id and normalize_ticker(other.symbol) == want:
+        clash = [t for t in body.symbols if t in other.symbols]
+        if other.id != config_id and clash:
             raise HTTPException(
                 409,
-                f"「{other.name}」已經在 {want}（{'合約' if body.market == 'futures' else '現貨'}）上啟用。"
-                "同一個交易對同時只能啟用一個策略，否則它們會共用同一個部位、互相平倉；請先停用它",
+                f"「{other.name}」已經在 {'、'.join(clash)}（{'合約' if body.market == 'futures' else '現貨'}）上啟用。"
+                "同一個交易對同時只能有一個啟用中的策略，否則它們會共用同一個部位、互相平倉；"
+                "請先停用它，或從其中一個策略拿掉這個幣",
             )
 
 
@@ -122,31 +145,6 @@ def _runner(request: Request):
 @router.get("/catalog")
 async def catalog():
     return [cls.describe() for cls in REGISTRY.values()]
-
-
-async def _shadow_stats(s: AsyncSession, ex: Executor) -> dict[int, OwnerStats]:
-    """影子策略的虛擬交易績效；還沒平倉的用目前價格算未實現損益。"""
-    out: dict[int, OwnerStats] = {}
-    prices: dict[tuple[str, str], float | None] = {}
-    for t in (await s.scalars(select(ShadowTrade).order_by(ShadowTrade.entry_time, ShadowTrade.id))).all():
-        st = out.setdefault(t.strategy_id, OwnerStats())
-        # 資金費算進已實現（跟回測的淨損益一致）
-        trip = RoundTrip(t.symbol, t.market, t.side, t.entry_time.isoformat(), qty=t.qty, fees=t.entry_fee + t.exit_fee,
-                         realized=-(t.funding or 0))
-        if t.exit_time:
-            trip.closed_at, trip.realized = t.exit_time.isoformat(), t.pnl - (t.funding or 0)
-            st.trips.append(trip)
-        else:
-            key = (t.market, t.symbol)
-            if key not in prices:
-                try:
-                    prices[key] = await ex.market_data[t.market].fetch_price(t.symbol)
-                except Exception:  # 拿不到價格就不顯示未實現損益
-                    prices[key] = None
-            price = prices[key]
-            trip.unrealized = None if price is None else (price - t.entry_price) * t.qty * (1 if t.side == "long" else -1)
-            st.open.append(trip)
-    return out
 
 
 @router.get("/performance")
@@ -167,12 +165,8 @@ async def performance(s: AsyncSession = Depends(get_session), ex: Executor = Dep
             o["unrealized"] = unrealized.get((o["symbol"], o["market"]))
         return out
 
-    shadows = await _shadow_stats(s, ex)
     configs = (await s.scalars(select(StrategyConfig).order_by(StrategyConfig.id))).all()
-    result = [
-        {"config": c.to_dict(), **(shadows.get(c.id, OwnerStats()).summary() if c.mode == "shadow" else summary(("strategy", c.id)))}
-        for c in configs
-    ]
+    result = [{"config": c.to_dict(), **summary(("strategy", c.id))} for c in configs]
     old_names = names_from_signals(signals)
     others = [{"label": owner_label(owner, {}, old_names), **summary(owner)} for owner in sorted(stats, key=str)]
     return {"strategies": result, "others": others}
@@ -180,8 +174,11 @@ async def performance(s: AsyncSession = Depends(get_session), ex: Executor = Dep
 
 @router.get("/checks")
 async def checks(request: Request):
-    """啟用中策略最後一根 K 棒的各條件狀態（策略執行時算好的；後端重啟後要等第一次判斷）。"""
-    return {str(k): v for k, v in _runner(request).checks.items()}
+    """啟用中策略最後一根 K 棒的各條件狀態，{策略 id: {幣: 狀態}}（策略執行時算好的；後端重啟後要等第一次判斷）。"""
+    out: dict[str, dict] = {}
+    for (cid, ticker), v in _runner(request).checks.items():
+        out.setdefault(str(cid), {})[ticker] = v
+    return out
 
 
 @router.get("")
@@ -191,16 +188,15 @@ async def list_configs(s: AsyncSession = Depends(get_session)):
 
 @router.post("")
 async def create_config(body: StrategyBody, s: AsyncSession = Depends(get_session), ex: Executor = Depends(get_executor)):
-    await _validate(body, ex)
+    await _validate_config(body, ex)
     await _check_one_per_symbol(s, body)
-    cfg = StrategyConfig(**body.model_dump())
-    cfg.symbol = cfg.symbol.upper()
+    cfg = StrategyConfig(**body.model_dump(), states={})
     if cfg.enabled:
         cfg.enabled_at = utcnow()
     s.add(cfg)
     await s.commit()
     await ex.bus.emit("strategy", cfg.to_dict(), category="system",
-                      message=f"新增策略「{cfg.name}」（{cfg.strategy} {cfg.symbol} {cfg.market} {cfg.interval}）"
+                      message=f"新增策略「{cfg.name}」（{cfg.strategy} {'、'.join(cfg.symbols)} {cfg.market} {cfg.interval}）"
                       + ("，已啟用" if cfg.enabled else ""))
     return cfg.to_dict()
 
@@ -213,22 +209,24 @@ async def update_config(
     cfg = await s.get(StrategyConfig, config_id)
     if not cfg:
         raise HTTPException(404)
-    await _validate(body, ex)
+    await _validate_config(body, ex)
     await _check_one_per_symbol(s, body, config_id)
-    # 只改名稱、開關或下單金額不算改了判斷邏輯，不必重新開始觀察
+    # 只改名稱、開關、幣種或下單金額不算改了判斷邏輯，不必重新開始觀察（新加的幣從頭觀察，其他幣照舊）
     changed_logic = any(
-        getattr(cfg, k) != v for k, v in body.model_dump(exclude={"name", "enabled", *ORDER_FIELDS, *PYRAMID_FIELDS}).items()
+        getattr(cfg, k) != v
+        for k, v in body.model_dump(exclude={"name", "enabled", "symbols", *ORDER_FIELDS, *PYRAMID_FIELDS}).items()
     )
     turned_on = body.enabled and not cfg.enabled
     changes = describe_changes(cfg, body)
     for k, v in body.model_dump().items():
         setattr(cfg, k, v)
-    cfg.symbol = cfg.symbol.upper()
     if changed_logic or turned_on:
         # 參數改了或重新啟用：重新觀察，等「之後」判斷改變才下單，不會立刻進場
-        cfg.last_target = cfg.last_bar_time = None
+        cfg.states = {}
         if cfg.enabled:  # 從現在開始觀察，「實際績效」的回測同期間從這裡算起
             cfg.enabled_at = utcnow()
+    else:  # 拿掉的幣不再記狀態，錯誤訊息也一起清掉
+        cfg.states = {t: {**st, "error": None} for t, st in (cfg.states or {}).items() if t in cfg.symbols}
     cfg.last_error = None
     await s.commit()
     _runner(request).reset(cfg.id)
@@ -240,13 +238,13 @@ async def update_config(
 
 # 操作紀錄裡顯示的欄位名稱，順序就是紀錄的順序
 CHANGE_LABELS = {
-    "name": "名稱", "enabled": "開關", "mode": "模式", "strategy": "策略", "symbol": "交易對", "market": "市場",
+    "name": "名稱", "enabled": "開關", "strategy": "策略", "symbols": "幣種", "market": "市場",
     "interval": "週期", "params": "參數", "enter_on_enable": "啟用時立即進場", "size_mode": "金額方式",
     "size_value": "金額", "leverage": "槓桿", "stop_loss_pct": "停損", "take_profit_pct": "停利",
     "pyramid_atr": "加碼間距", "pyramid_max": "加碼次數", "pyramid_frac": "加碼份量",
 }
 _WORDS = {
-    "market": {"spot": "現貨", "futures": "合約"}, "mode": {"live": "實際下單", "shadow": "影子模式"},
+    "market": {"spot": "現貨", "futures": "合約"},
     "size_mode": {"fixed": "固定金額", "percent": "可用資金 %", "equity": "總權益 %"},
     "enabled": {True: "啟用", False: "停用"}, "enter_on_enable": {True: "開", False: "關"},
 }
@@ -255,6 +253,8 @@ _WORDS = {
 def _show(field: str, v) -> str:
     if v is None:
         return "不加碼" if field in PYRAMID_FIELDS else "照設定頁"
+    if field == "symbols":
+        return "、".join(t.removesuffix("USDT") for t in v)
     if field in _WORDS:
         return _WORDS[field].get(v, str(v))
     if isinstance(v, float):
@@ -265,7 +265,7 @@ def _show(field: str, v) -> str:
 
 def describe_changes(cfg: StrategyConfig, body: StrategyBody) -> list[str]:
     """這次修改了哪些欄位，例如「市場 現貨 → 合約」；參數太長，只寫「參數已修改」。"""
-    new = body.model_dump() | {"symbol": body.symbol.upper()}
+    new = body.model_dump()
     out = []
     for field, label in CHANGE_LABELS.items():
         old, val = getattr(cfg, field), new[field]
@@ -280,7 +280,6 @@ async def delete_config(config_id: int, s: AsyncSession = Depends(get_session), 
     cfg = await s.get(StrategyConfig, config_id)
     if not cfg:
         raise HTTPException(404)
-    await s.execute(delete(ShadowTrade).where(ShadowTrade.strategy_id == config_id))
     await s.delete(cfg)
     await s.commit()
     await ex.bus.emit("strategy", None, category="system", message=f"刪除策略「{cfg.name}」（既有持倉不會自動平倉）")
@@ -363,7 +362,7 @@ async def backtest(
 
 # ---------------------------------------------------------------------------- 投資組合回測
 class PortfolioBody(BaseModel):
-    ids: list[int] | None = None  # 沒給 = 所有啟用中、實際下單的策略
+    ids: list[int] | None = None  # 沒給 = 所有啟用中的策略
     bars: int = Field(3000, ge=100, le=20000)  # 每個策略各自週期的 K 棒數
     start_equity: float = Field(10_000, gt=0)
     breaker: bool = True  # 照「設定」頁的回撤熔斷
@@ -388,24 +387,23 @@ async def portfolio_backtest(
 ):
     """多個策略共用一個帳戶一起回測：部位大小照各自的下單規則、以當下的共用權益計算（見 strategies/portfolio.py）。"""
     q = select(StrategyConfig).order_by(StrategyConfig.id)
-    q = q.where(StrategyConfig.id.in_(body.ids)) if body.ids else q.where(
-        StrategyConfig.enabled.is_(True), StrategyConfig.mode == "live")
+    q = q.where(StrategyConfig.id.in_(body.ids)) if body.ids else q.where(StrategyConfig.enabled.is_(True))
     configs = (await s.scalars(q)).all()
     if not configs:
         raise HTTPException(422, "沒有可以回測的策略")
-    if len(configs) > 20:
-        raise HTTPException(422, "一次最多 20 個策略")
+    if sum(len(c.symbols) for c in configs) > 40:
+        raise HTTPException(422, "一次最多 40 個（策略 × 幣）")
     bot = await load_bot_settings(s)
     async with _portfolio_lock:
         legs = []
-        for cfg in configs:
+        for cfg, ticker in [(c, t) for c in configs for t in c.symbols]:
             strat = build_strategy(cfg.strategy, cfg.params)
-            await _attach(request, [strat], cfg.symbol)
-            symbol = await ex.market_data[cfg.market].resolve_symbol(cfg.symbol)
+            await _attach(request, [strat], ticker)
+            symbol = await ex.market_data[cfg.market].resolve_symbol(ticker)
             candles = await fetch_candles(ex.market_data[cfg.market], symbol, cfg.interval, body.bars + strat.warmup)
             warm = max(0, len(candles) - body.bars)
             if len(candles) - warm < 50:
-                raise HTTPException(422, f"「{cfg.name}」歷史 K 線不足")
+                raise HTTPException(422, f"「{cfg.name}」{ticker} 歷史 K 線不足")
             rules = order_rules(bot, cfg)
             for f in ("size_mode", "size_value", "leverage"):
                 if getattr(body, f) is not None:
@@ -414,10 +412,10 @@ async def portfolio_backtest(
             res = run_backtest(
                 strat, candles, market=cfg.market, size_mode="fixed", size_value=1, leverage=1, start_equity=1e9,
                 warmup=warm, stop_loss_pct=rules.stop_loss_pct, take_profit_pct=rules.take_profit_pct,
-                follow_initial=cfg.enter_on_enable, **await _funding(request, cfg.market, cfg.symbol),
+                follow_initial=cfg.enter_on_enable, **await _funding(request, cfg.market, ticker),
                 **_pyramid(cfg),
             )
-            legs.append(Leg(cfg.id, cfg.name, cfg.symbol, cfg.market, rules.size_mode, rules.size_value,
+            legs.append(Leg(cfg.id, cfg.name, ticker, cfg.market, rules.size_mode, rules.size_value,
                             rules.leverage, candles[warm:], res.trades, cfg.pyramid_frac or 0.5))
         out = run_portfolio(legs, start_equity=body.start_equity, max_open=bot.max_open_positions,
                             max_drawdown_pct=bot.max_drawdown_pct if body.breaker else 0)

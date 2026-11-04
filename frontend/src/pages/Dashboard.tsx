@@ -52,11 +52,13 @@ export function Dashboard() {
     const busy = new Set((positions.data ?? []).map((p) => `${p.market}:${toTicker(p.symbol)}`));
     const idle = new Map<string, Extract<ArenaItem, { kind: "idle" }>>();
     for (const c of strategies.data ?? []) {
-      const key = `${c.market}:${toTicker(c.symbol)}`;
-      if (!c.enabled || busy.has(key)) continue;
-      const entry = idle.get(key) ?? { kind: "idle", key: `idle:${key}`, symbol: toTicker(c.symbol), market: c.market, strategies: [] };
-      entry.strategies.push({ name: c.name, interval: c.interval, shadow: c.mode === "shadow" });
-      idle.set(key, entry);
+      for (const sym of c.symbols) {
+        const key = `${c.market}:${toTicker(sym)}`;
+        if (!c.enabled || busy.has(key)) continue;
+        const entry = idle.get(key) ?? { kind: "idle", key: `idle:${key}`, symbol: toTicker(sym), market: c.market, strategies: [] };
+        entry.strategies.push({ name: c.name, interval: c.interval });
+        idle.set(key, entry);
+      }
     }
     return [...held, ...idle.values()];
   }, [positions.data, prices, strategies.data]);

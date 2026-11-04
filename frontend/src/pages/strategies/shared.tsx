@@ -50,11 +50,20 @@ export function orderSummary(c: StrategyConfig, bot: BotSettings | undefined): s
 }
 
 export type Draft = OrderRules & Pyramid & {
-  id?: number; name: string; strategy: string; symbol: string; market: Market; interval: string;
-  params: Record<string, any>; enabled: boolean; enter_on_enable: boolean; mode: "live" | "shadow";
+  id?: number; name: string; strategy: string; symbols: string[]; market: Market; interval: string;
+  params: Record<string, any>; enabled: boolean; enter_on_enable: boolean;
 };
 
-export const autoName = (symbol: string, label: string, interval: string) => `${symbol.replace(/USDT$/, "")} ${label.split(/[（ ]/)[0]} ${interval}`;
+/** 編輯表單的初始值（從既有策略） */
+export const draftOf = (c: StrategyConfig): Draft => ({
+  id: c.id, name: c.name, strategy: c.strategy, symbols: c.symbols, market: c.market, interval: c.interval, params: c.params,
+  enabled: c.enabled, enter_on_enable: c.enter_on_enable, ...pickOrder(c), ...pickPyramid(c),
+});
+
+export const autoName = (label: string, interval: string) => `${label.split(/[（ ]/)[0]} ${interval}`;
+
+/** 幣名縮寫：BTCUSDT → BTC */
+export const coin = (s: string) => s.replace(/USDT$/, "");
 
 export const defaults = (info: StrategyInfo) => Object.fromEntries(info.params.map((p) => [p.name, structuredClone(p.default)]));
 

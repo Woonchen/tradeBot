@@ -132,6 +132,12 @@ h2 { font-size: 15px; margin: 0 0 12px; }
 .badge.long, .badge.executed, .badge.filled, .badge.info-ok { color: var(--up-text); }
 .badge.short, .badge.rejected, .badge.failed, .badge.error { color: var(--down-text); }
 .badge.warn, .badge.accepted { color: var(--warn-text); }
+.group-row td { background: var(--surface-2); }
+.coin-targets { display: grid; gap: 4px; justify-items: start; }
+.symbols-field { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chip-x { border: 0; background: none; color: var(--text-3); cursor: pointer; padding: 0 0 0 2px; font-size: 14px; line-height: 1; }
+.chip-x:hover:not(:disabled) { color: var(--down-text); }
+.chip-x:disabled { cursor: default; opacity: .4; }
 .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
 /* ---------- table ---------- */
@@ -154,8 +160,8 @@ tr:last-child td { border-bottom: 0; }
 .seg button { border: 0; background: var(--surface); padding: 5px 10px; cursor: pointer; color: var(--text-2); }
 .seg button.on { background: var(--surface-2); color: var(--text); font-weight: 600; }
 input, select { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
-label.field { display: grid; gap: 4px; font-size: 13px; color: var(--text-2); }
-label.field small { color: var(--text-3); }
+label.field, div.field { display: grid; gap: 4px; font-size: 13px; color: var(--text-2); }
+label.field small, div.field small { color: var(--text-3); }
 .form-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
 
 /* ---------- backtest ---------- */

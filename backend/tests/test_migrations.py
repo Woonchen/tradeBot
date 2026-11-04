@@ -125,3 +125,61 @@ async def test_0004_links_existing_trades_to_positions(tmp_path):
         rows = (await conn.execute(text("SELECT id, position_id FROM trades ORDER BY id"))).all()
     assert [tuple(r) for r in rows] == [(1, 1), (2, 1), (3, 2), (4, 2), (5, 3)]
     await engine.dispose()
+
+
+async def test_0013_merges_coins_and_removes_shadows(tmp_path):
+    """影子策略刪掉；設定完全相同、只有幣不同的策略合併成一個，舊訊號改指向合併後的策略。"""
+    import json
+
+    from alembic import command
+    from alembic.config import Config
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'm.db'}")
+
+    def to_0012(conn):
+        cfg = Config()
+        cfg.set_main_option("script_location", "app/migrations")
+        cfg.attributes["connection"] = conn
+        command.upgrade(cfg, "0012")
+
+    vp = json.dumps({"rules": {"x": 1}})
+    async with engine.begin() as conn:
+        await conn.run_sync(to_0012)
+        await conn.execute(text(
+            "INSERT INTO strategy_configs (id, name, strategy, symbol, market, interval, params, enabled, mode, "
+            "leverage, last_target, last_bar_time, created_at, enabled_at) VALUES "
+            f"(1, 'BTC 4h 均線｜+VP', 'rules', 'BTCUSDT', 'futures', '4h', '{vp}', 1, 'live', 5, 'long', 100, '2026-10-01', '2026-10-28'),"
+            f"(2, 'ETH 4h 均線｜+VP', 'rules', 'ETHUSDT', 'futures', '4h', '{vp}', 1, 'live', 5, 'flat', 100, '2026-09-01', '2026-10-27'),"
+            f"(3, 'BTC 4h 均線｜影子 原版', 'rules', 'BTCUSDT', 'futures', '4h', '{vp}', 1, 'shadow', 5, 'flat', 100, '2026-10-01', NULL),"
+            f"(4, 'SOL 4h 均線｜+VP', 'rules', 'SOLUSDT', 'futures', '4h', '{vp}', 1, 'live', 3, NULL, NULL, '2026-10-01', NULL),"
+            "(5, 'BTC 15m 急跌', 'vol_dip', 'BTCUSDT', 'futures', '15m', '{}', 0, 'live', 5, NULL, NULL, '2026-10-01', NULL)"
+        ))
+        await conn.execute(text(
+            "INSERT INTO shadow_trades (strategy_id, symbol, market, side, qty, entry_price, entry_bar, entry_time, "
+            "entry_fee, exit_fee, pnl) VALUES (3, 'BTCUSDT', 'futures', 'long', 1, 100, 0, '2026-10-01', 0, 0, 0)"
+        ))
+        await conn.execute(text(
+            "INSERT INTO signals (id, received_at, source, strategy, ticker, market, action, target, dedupe_key, "
+            "raw_payload, status) VALUES "
+            "(1, '2026-10-29', 'strategy', 'ETH 4h 均線｜+VP', 'ETHUSDT', 'futures', 'long', 'long', 'a', '{\"strategy_id\": 2}', 'executed'),"
+            "(2, '2026-10-29', 'manual', '', 'BTCUSDT', 'futures', 'long', 'long', 'b', '{}', 'executed')"
+        ))
+    async with engine.begin() as conn:
+        await conn.run_sync(migrate.upgrade)
+    async with engine.connect() as conn:
+        rows = (await conn.execute(text(
+            "SELECT id, name, symbols, states, created_at, enabled_at FROM strategy_configs ORDER BY id"))).all()
+        raws = [json.loads(r[0]) for r in (await conn.execute(text("SELECT raw_payload FROM signals ORDER BY id"))).all()]
+        tables = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
+    out = {r[0]: (r[1], json.loads(r[2]), json.loads(r[3])) for r in rows}
+    # 1、2 合併（槓桿一樣）；影子 3 刪掉；4 槓桿不同、5 策略不同，各自保留
+    assert out == {
+        1: ("4h 均線｜+VP", ["BTCUSDT", "ETHUSDT"],
+            {"BTCUSDT": {"target": "long", "bar_time": 100}, "ETHUSDT": {"target": "flat", "bar_time": 100}}),
+        4: ("SOL 4h 均線｜+VP", ["SOLUSDT"], {}),  # 沒有合併的保留原本名稱
+        5: ("BTC 15m 急跌", ["BTCUSDT"], {}),
+    }
+    assert str(rows[0][4])[:10] == "2026-09-01" and str(rows[0][5])[:10] == "2026-10-27"  # 取最早的
+    assert raws == [{"strategy_id": 1}, {}]  # 舊訊號改指向合併後的策略，績效不分家
+    assert "shadow_trades" not in tables
+    await engine.dispose()

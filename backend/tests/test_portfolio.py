@@ -90,9 +90,9 @@ async def test_portfolio_api_uses_enabled_live_strategies(env, monkeypatch):  # 
 
     monkeypatch.setattr(api, "fetch_candles", fake_fetch)
     async with sf() as s:
-        for i, (sym, mode, on) in enumerate([("BTCUSDT", "live", True), ("BTCUSDT", "shadow", True), ("BTCUSDT", "live", False)]):
-            s.add(StrategyConfig(name=f"t{i}", strategy="ma_trend", symbol=sym, market="futures", interval="4h",
-                                 params={"length": 20}, enabled=on, mode=mode, size_mode="equity", size_value=50, leverage=2))
+        for i, (syms, on) in enumerate([(["BTCUSDT"], True), (["ETHUSDT", "SOLUSDT"], False)]):
+            s.add(StrategyConfig(name=f"t{i}", strategy="ma_trend", symbols=syms, market="futures", interval="4h",
+                                 params={"length": 20}, enabled=on, size_mode="equity", size_value=50, leverage=2))
         await s.commit()
 
     async def session():
@@ -106,10 +106,10 @@ async def test_portfolio_api_uses_enabled_live_strategies(env, monkeypatch):  # 
     r = c.post("/api/strategies/portfolio-backtest", json={"bars": 500})
     assert r.status_code == 200, r.text
     d = r.json()
-    assert [x["name"] for x in d["legs"]] == ["t0"]  # 預設只跑啟用中、實際下單的
+    assert [x["name"] for x in d["legs"]] == ["t0"]  # 預設只跑啟用中的
     assert d["stats"]["trades"] > 0 and len(d["equity"]) > 400
-    d2 = c.post("/api/strategies/portfolio-backtest", json={"ids": [1, 2, 3], "bars": 500}).json()
-    assert len(d2["legs"]) == 3
+    d2 = c.post("/api/strategies/portfolio-backtest", json={"ids": [1, 2], "bars": 500}).json()
+    assert [(x["name"], x["symbol"]) for x in d2["legs"]] == [("t0", "BTCUSDT"), ("t1", "ETHUSDT"), ("t1", "SOLUSDT")]  # 每個幣一條
     assert c.post("/api/strategies/portfolio-backtest", json={"ids": [99]}).status_code == 422
     # 這次回測統一用別的下單規則：不改策略本身；部位加倍 → 損益變大（虧損會複利縮小本金，所以不到兩倍）
     big = c.post("/api/strategies/portfolio-backtest", json={"bars": 500, "size_value": 100, "leverage": 2}).json()

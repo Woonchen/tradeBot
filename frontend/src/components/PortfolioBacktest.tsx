@@ -21,8 +21,8 @@ const fmtDate = (t: number | null) => (t === null ? "—" : new Date(t * 1000).t
 /** 多個策略共用同一個帳戶一起回測：部位大小照各自的下單規則、以當下的共用權益計算。 */
 export function PortfolioBacktest({ configs }: { configs: StrategyConfig[] }) {
   const bot = useQuery({ queryKey: ["bot"], queryFn: () => api<BotSettings>("/api/bot") });
-  const defaults = configs.filter((c) => c.enabled && c.mode === "live").map((c) => c.id);
-  const [picked, setPicked] = useState<number[] | null>(null); // null = 預設（啟用中、實際下單的）
+  const defaults = configs.filter((c) => c.enabled).map((c) => c.id);
+  const [picked, setPicked] = useState<number[] | null>(null); // null = 預設（啟用中的）
   const ids = picked ?? defaults;
   const [bars, setBars] = useState(3000);
   const [equity, setEquity] = useState(10000);
@@ -50,7 +50,7 @@ export function PortfolioBacktest({ configs }: { configs: StrategyConfig[] }) {
         {configs.map((c) => (
           <label key={c.id} className="check">
             <input type="checkbox" checked={ids.includes(c.id)} onChange={() => toggle(c.id)} />
-            {c.name}<span className="muted">{c.mode === "shadow" ? "（影子）" : !c.enabled ? "（停用）" : ""}</span>
+            {c.name}<span className="muted">（{c.symbols.length} 個幣{c.enabled ? "" : "，停用"}）</span>
           </label>
         ))}
       </div>
@@ -127,7 +127,7 @@ function PortfolioView({ r }: { r: PortfolioResult }) {
         <table>
           <thead><tr><th>策略</th><th>交易對</th><th className="num">交易</th><th className="num">勝率</th><th className="num">淨損益（USDT）</th></tr></thead>
           <tbody>{[...r.legs].sort((a, b) => b.net - a.net).map((x) => (
-            <tr key={x.id}>
+            <tr key={`${x.id}:${x.symbol}`}>
               <td>{x.name}</td><td className="muted">{x.symbol}</td><td className="num">{x.trades}</td>
               <td className="num">{fmtPct(x.win_rate)}</td>
               <td className={`num ${pnlClass(x.net)}`}>{fmtSigned(x.net)}</td>

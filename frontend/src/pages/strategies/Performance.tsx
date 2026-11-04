@@ -1,7 +1,8 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { api, type BacktestResult, type LivePerf, type PerformanceReport, type StrategyConfig } from "../../api/client";
+import { api, type LivePerf, type PerformanceReport, type PortfolioResult, type StrategyConfig } from "../../api/client";
+import { toTicker } from "../../components/SymbolSelect";
 import { fmtNum, fmtPct, fmtSigned, fmtTime, INTERVAL_SEC, pnlClass } from "../../format";
-import { fmtDate, TARGET_ZH, orderBody, pyramidBody } from "./shared";
+import { fmtDate, TARGET_ZH, coin } from "./shared";
 
 /** 策略最近一次啟用以來的 K 棒數，用來回測同一段期間。 */
 const since = (c: StrategyConfig) => c.enabled_at ?? c.created_at;
@@ -16,22 +17,20 @@ function PerfCells({ p }: { p: LivePerf }) {
       <td className={`num ${pnlClass(p.net)}`}>{fmtSigned(p.net)}</td>
       <td className="num">{fmtNum(p.fees)}</td>
       <td>{p.open.length === 0 ? <span className="muted">—</span> : p.open.map((o) => (
-        <div key={o.symbol}><span className={`badge ${o.side}`}>{TARGET_ZH[o.side]}</span> <span className={pnlClass(o.unrealized)}>{fmtSigned(o.unrealized)}</span></div>
+        <div key={o.symbol}>{coin(toTicker(o.symbol))} <span className={`badge ${o.side}`}>{TARGET_ZH[o.side]}</span> <span className={pnlClass(o.unrealized)}>{fmtSigned(o.unrealized)}</span></div>
       ))}</td>
     </>
   );
 }
 
-/** 每個策略的實際成交績效，並可用同一段期間回測對照。 */
+/** 每個策略的實際成交績效（所有幣合計），並可用同一段期間回測對照。 */
 export function Performance({ labelOf }: { labelOf: (key: string) => string }) {
   const perf = useQuery({ queryKey: ["strategies", "performance"], queryFn: () => api<PerformanceReport>("/api/strategies/performance"), refetchInterval: 30_000 });
   const cmp = useMutation({
-    mutationFn: (c: StrategyConfig) => api<BacktestResult>("/api/strategies/backtest", {
+    // 這個策略的所有幣一起回測（共用一個帳戶，跟實際下單一樣）
+    mutationFn: (c: StrategyConfig) => api<PortfolioResult>("/api/strategies/portfolio-backtest", {
       method: "POST",
-      body: JSON.stringify({
-        strategy: c.strategy, symbol: c.symbol, market: c.market, interval: c.interval, params: c.params,
-        bars: Math.min(barsSince(c), 20000), enter_on_enable: c.enter_on_enable, ...orderBody(c), ...pyramidBody(c),
-      }),
+      body: JSON.stringify({ ids: [c.id], bars: Math.max(100, Math.min(barsSince(c), 20000)) }),
     }),
   });
   if (!perf.data) return null;
@@ -50,11 +49,11 @@ export function Performance({ labelOf }: { labelOf: (key: string) => string }) {
               const bt = shown ? cmp.data?.stats : undefined;
               return [
                 <tr key={c.id}>
-                  <td>{c.name}{c.mode === "shadow" && <span className="badge" style={{ marginLeft: 6 }}>影子（虛擬）</span>}<div className="muted" style={{ fontSize: 12 }}>{labelOf(c.strategy)} · {c.symbol} {c.interval}{c.enabled ? "" : " · 已停用"}</div></td>
+                  <td>{c.name}<div className="muted" style={{ fontSize: 12 }}>{labelOf(c.strategy)} · {c.symbols.map(coin).join("、")} · {c.interval}{c.enabled ? "" : " · 已停用"}</div></td>
                   <td className="muted">{fmtTime(since(c))}</td>
                   <PerfCells p={x} />
                   <td>
-                    <button className="btn small" disabled={bars < 50 || cmp.isPending} title={bars < 50 ? "啟用未滿 50 根 K 棒，還不能比較" : ""}
+                    <button className="btn small" disabled={bars < 100 || cmp.isPending} title={bars < 100 ? "啟用未滿 100 根 K 棒，還不能比較" : ""}
                       onClick={() => cmp.mutate(c)}>{cmp.isPending && shown ? "回測中…" : "回測同期間"}</button>
                   </td>
                 </tr>,
@@ -63,8 +62,9 @@ export function Performance({ labelOf }: { labelOf: (key: string) => string }) {
                     <td colSpan={9} style={{ background: "var(--surface-2)" }}>
                       {cmp.isError ? <span className="error-text">{(cmp.error as Error).message}</span> : bt && (
                         <span style={{ fontSize: 13 }}>
-                          同期間回測（{fmtDate(bt.from)} ～ {fmtDate(bt.to)}）：完整交易 <b>{bt.trades}</b>、勝率 <b>{fmtPct(bt.win_rate)}</b>、
-                          獲利因子 <b>{bt.profit_factor === null ? "—" : fmtNum(bt.profit_factor)}</b>、報酬 <b className={pnlClass(bt.total_return)}>{fmtSigned(bt.total_return * 100)}%</b>
+                          同期間回測（{fmtDate(bt.from)} ～ {fmtDate(bt.to)}，所有幣共用 {fmtNum(bt.start_equity, 0)} USDT）：完整交易 <b>{bt.trades}</b>、
+                          報酬 <b className={pnlClass(bt.total_return)}>{fmtSigned(bt.total_return * 100)}%</b>、最大回撤 <b>{fmtPct(bt.max_drawdown)}</b>
+                          {cmp.data!.legs.length > 1 && <span className="muted">（{cmp.data!.legs.map((l) => `${coin(l.symbol)} ${fmtSigned(l.net)}`).join("、")}）</span>}
                           <span className="muted">　交易數或勝率差很多時，可能是全域停損、下單失敗或手動操作造成的；金額依回測條件計算，跟實際金額不能直接比</span>
                         </span>
                       )}

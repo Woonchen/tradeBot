@@ -191,22 +191,23 @@ class BotSettings(Base):
 
 
 class StrategyConfig(Base):
-    """一個正在（或可以）自動執行的策略：哪個策略、哪個交易對、哪個週期、什麼參數。"""
+    """一個正在（或可以）自動執行的策略：哪個策略、哪些幣、哪個週期、什麼參數。
+
+    同一組設定可以套用到好幾個幣（symbols），每個幣各自判斷、各自持倉，執行狀態記在 states。
+    """
 
     __tablename__ = "strategy_configs"
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(64))
     strategy: Mapped[str] = mapped_column(String(32))  # REGISTRY 的 key
-    symbol: Mapped[str] = mapped_column(String(40))  # 例如 BTCUSDT
+    symbols: Mapped[list] = mapped_column(JSON, default=list)  # 例如 ["BTCUSDT", "ETHUSDT"]
     market: Mapped[str] = mapped_column(String(10))
     interval: Mapped[str] = mapped_column(String(4))
     params: Mapped[dict] = mapped_column(JSON, default=dict)
     enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     # 啟用後第一次判斷就照目前判斷進場；預設 False：只記下判斷，等判斷改變才下單
     enter_on_enable: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
-    # live：真的下單；shadow：影子模式，只記錄虛擬交易（shadow_trades），不下單也不佔用部位
-    mode: Mapped[str] = mapped_column(String(8), default="live", server_default="live")
     # 這個策略自己的下單規則；None = 沿用「設定」頁（保證金模式、持倉上限、每日虧損上限一律用設定頁）
     size_mode: Mapped[str | None] = mapped_column(String(8))  # fixed / percent / equity
     size_value: Mapped[float | None] = mapped_column(Float)
@@ -218,52 +219,24 @@ class StrategyConfig(Base):
     pyramid_atr: Mapped[float | None] = mapped_column(Float)
     pyramid_max: Mapped[int | None] = mapped_column(Integer)
     pyramid_frac: Mapped[float | None] = mapped_column(Float)
-    # 執行狀態：最後一根處理過的 K 棒、當時策略的判斷
-    last_target: Mapped[str | None] = mapped_column(String(5))
-    last_bar_time: Mapped[int | None] = mapped_column(Integer)
+    # 每個幣的執行狀態：{"BTCUSDT": {"target": "long", "bar_time": 1700000000, "error": None}}
+    # target = 最後一根處理過的 K 棒（bar_time）當時的判斷；沒有這個幣 = 還沒判斷過
+    states: Mapped[dict] = mapped_column(JSON, default=dict)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    last_error: Mapped[str | None] = mapped_column(Text)
+    last_error: Mapped[str | None] = mapped_column(Text)  # 最近一次執行有錯的幣和訊息
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     # 最近一次啟用的時間（停用後保留），「實際績效」用它決定回測同期間要從哪裡算起
     enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
+    def state(self, symbol: str) -> dict:
+        return (self.states or {}).get(symbol, {})
 
-class ShadowTrade(Base):
-    """影子模式的虛擬交易：策略照常判斷，但只記錄「如果下單會怎樣」，不送單。
+    def target(self, symbol: str) -> str | None:
+        return self.state(symbol).get("target")
 
-    以 K 棒收盤價成交、手續費用 taker 費率估算，下單金額照「設定」頁規則套在每個策略自己的
-    虛擬帳戶上（起始 SHADOW_START_EQUITY）。exit_time 為空代表仍持倉。
-    """
-
-    __tablename__ = "shadow_trades"
-
-    id: Mapped[int] = mapped_column(primary_key=True)
-    strategy_id: Mapped[int] = mapped_column(ForeignKey("strategy_configs.id", name="fk_shadow_trades_strategy_id"), index=True)
-    symbol: Mapped[str] = mapped_column(String(40))
-    market: Mapped[str] = mapped_column(String(10))
-    side: Mapped[str] = mapped_column(String(5))  # long / short
-    qty: Mapped[float] = mapped_column(Float)
-    entry_price: Mapped[float] = mapped_column(Float)
-    # 產生進場判斷的那根 K 棒（開盤時間，秒）；之後的 K 棒才檢查停損停利。加碼時移到加碼那根
-    entry_bar: Mapped[int] = mapped_column(Integer)
-    entry_time: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    entry_fee: Mapped[float] = mapped_column(Float, default=0)
-    stop_price: Mapped[float | None] = mapped_column(Float)
-    take_profit_price: Mapped[float | None] = mapped_column(Float)
-    exit_price: Mapped[float | None] = mapped_column(Float)
-    exit_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
-    exit_fee: Mapped[float] = mapped_column(Float, default=0)
-    pnl: Mapped[float] = mapped_column(Float, default=0)
-    exit_reason: Mapped[str | None] = mapped_column(String(12))  # signal / stop / take_profit
-    # 合約的資金費（正 = 付出、負 = 收到），規則跟回測一樣；funding_until = 已經結算到哪個時間（秒）
-    funding: Mapped[float] = mapped_column(Float, default=0, server_default="0")
-    funding_until: Mapped[int | None] = mapped_column(Integer)
-    # 加碼：已加次數、最後一次成交價（entry_price 是加碼後的平均成本）
-    adds: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    last_fill_price: Mapped[float | None] = mapped_column(Float)
-
-
-SHADOW_START_EQUITY = 10_000.0
+    def set_state(self, symbol: str, **kw) -> None:
+        # JSON 欄位要整個換掉，SQLAlchemy 才知道有改
+        self.states = {**(self.states or {}), symbol: {**self.state(symbol), **kw}}
 
 
 # ---------------------------------------------------------------------------- 市場情緒

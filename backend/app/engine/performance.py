@@ -65,7 +65,7 @@ class RoundTrip:
     qty: float = 0.0
     realized: float = 0.0
     fees: float = 0.0
-    unrealized: float | None = None  # 影子模式的未平倉虛擬交易用；實際部位的未實現損益由 API 從部位表補上
+    unrealized: float | None = None  # 未實現損益由 API 從部位表補上
 
     @property
     def net(self) -> float:

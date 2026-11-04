@@ -3,12 +3,15 @@ import { Fragment } from "react";
 import { Link } from "react-router-dom";
 import { api, type ConditionCheck, type PerformanceReport, type StrategyCheck, type StrategyConfig } from "../api/client";
 import { fmtNum, fmtPrice, fmtSigned, fmtTime, fmtUntil, INTERVAL_SEC, pnlClass } from "../format";
+import { toTicker } from "./SymbolSelect";
 
 const JUDGE: Record<string, [string, string]> = { long: ["▲ 多", "long"], short: ["▼ 空", "short"], flat: ["空手", ""] };
 
-/** 下一次判斷：最後處理的 K 棒再過一根收盤後幾秒（跟後端 strategy_runner 的排程一致）。 */
-const nextEval = (c: StrategyConfig) =>
-  c.last_bar_time === null ? Date.now() : (c.last_bar_time + 2 * INTERVAL_SEC[c.interval] + 3) * 1000;
+/** 下一次判斷：這個幣最後處理的 K 棒再過一根收盤後幾秒（跟後端 strategy_runner 的排程一致）。 */
+const nextEval = (c: StrategyConfig, sym: string) => {
+  const bar = c.states[sym]?.bar_time;
+  return bar == null ? Date.now() : (bar + 2 * INTERVAL_SEC[c.interval] + 3) * 1000;
+};
 
 const CMP: Record<string, string> = { ">": ">", "<": "<", ">=": "≥", "<=": "≤", crosses_above: "上穿", crosses_below: "下穿" };
 const GROUP: Record<string, string> = { long_entry: "做多進場", long_exit: "多單出場", short_entry: "做空進場", short_exit: "空單出場" };
@@ -56,7 +59,7 @@ export function StrategyStatus() {
   });
   const checks = useQuery({
     queryKey: ["strategies", "checks"],
-    queryFn: () => api<Record<string, StrategyCheck>>("/api/strategies/checks"),
+    queryFn: () => api<Record<string, Record<string, StrategyCheck>>>("/api/strategies/checks"),
     refetchInterval: 60_000,
   });
   const rows = (perf.data?.strategies ?? []).filter((x) => x.config.enabled);
@@ -69,34 +72,51 @@ export function StrategyStatus() {
       {rows.length === 0 ? <div className="empty">沒有啟用中的策略</div> : (
         <div className="table-wrap">
           <table>
-            <thead><tr><th>策略</th><th>目前判斷</th><th>持倉（未實現）</th><th className="num">已實現淨損益</th><th>下次判斷</th></tr></thead>
+            <thead><tr><th>幣</th><th>目前判斷</th><th>持倉（未實現）</th><th className="num">已實現淨損益</th><th>下次判斷</th></tr></thead>
             <tbody>{rows.map((x) => {
               const c = x.config;
-              const [label, cls] = JUDGE[c.last_target ?? ""] ?? ["—", ""];
-              const holding = x.open.length > 0;
-              // 判斷是多/空但沒有持倉：啟用時只記下判斷、等判斷改變才進場
-              const waiting = !holding && (c.last_target === "long" || c.last_target === "short");
-              const next = nextEval(c);
               return (
                 <Fragment key={c.id}>
-                <tr className="has-detail">
-                  <td>{c.name}{c.mode === "shadow" && <span className="badge" style={{ marginLeft: 6 }}>影子</span>}<div className="muted" style={{ fontSize: 12 }}>{c.symbol} {c.market === "futures" ? "合約" : "現貨"} · {c.interval}</div></td>
-                  <td>
-                    {c.last_target ? <span className={`badge ${cls}`}>{label}</span> : <span className="muted">—</span>}
-                    {waiting && <div className="muted" style={{ fontSize: 12 }}>等判斷改變才進場</div>}
+                <tr className="group-row">
+                  <td colSpan={3}>
+                    <b>{c.name}</b>
+                    <span className="muted" style={{ fontSize: 12 }}> · {c.market === "futures" ? "合約" : "現貨"} · {c.interval} · {c.symbols.length} 個幣</span>
                   </td>
-                  <td>{holding ? x.open.map((o) => (
-                    <div key={o.symbol}>
-                      <span className={`badge ${o.side}`}>{o.side === "long" ? "▲ 多" : "▼ 空"}</span>{" "}
-                      <span className={pnlClass(o.unrealized)}>{fmtSigned(o.unrealized)}</span>
-                    </div>
-                  )) : <span className="muted">—</span>}</td>
+                  {/* 已實現損益是整個策略（所有幣）合計 */}
                   <td className={`num ${pnlClass(x.net)}`}>{x.trades ? fmtSigned(x.net) : <span className="muted">—</span>}</td>
-                  <td>{fmtUntil(next)}<div className="muted" style={{ fontSize: 12 }}>{fmtTime(new Date(next).toISOString())}</div></td>
+                  <td />
                 </tr>
-                <tr className="detail-row">
-                  <td colSpan={5}><Checks check={checks.data?.[String(c.id)]} holding={holding ? (x.open[0].side as "long" | "short") : null} /></td>
-                </tr>
+                {c.symbols.map((sym) => {
+                  const target = c.states[sym]?.target ?? null;
+                  const err = c.states[sym]?.error;
+                  const [label, cls] = JUDGE[target ?? ""] ?? ["—", ""];
+                  const open = x.open.filter((o) => toTicker(o.symbol) === sym);
+                  // 判斷是多/空但沒有持倉：啟用時只記下判斷、等判斷改變才進場
+                  const waiting = open.length === 0 && (target === "long" || target === "short");
+                  const next = nextEval(c, sym);
+                  return (
+                    <Fragment key={sym}>
+                    <tr className="has-detail">
+                      <td>{sym.replace(/USDT$/, "")}{err && <div className="error-text" title={err}>⚠ {err.slice(0, 40)}</div>}</td>
+                      <td>
+                        {target ? <span className={`badge ${cls}`}>{label}</span> : <span className="muted">—</span>}
+                        {waiting && <div className="muted" style={{ fontSize: 12 }}>等判斷改變才進場</div>}
+                      </td>
+                      <td>{open.length ? open.map((o) => (
+                        <div key={o.symbol}>
+                          <span className={`badge ${o.side}`}>{o.side === "long" ? "▲ 多" : "▼ 空"}</span>{" "}
+                          <span className={pnlClass(o.unrealized)}>{fmtSigned(o.unrealized)}</span>
+                        </div>
+                      )) : <span className="muted">—</span>}</td>
+                      <td />
+                      <td>{fmtUntil(next)}<div className="muted" style={{ fontSize: 12 }}>{fmtTime(new Date(next).toISOString())}</div></td>
+                    </tr>
+                    <tr className="detail-row">
+                      <td colSpan={5}><Checks check={checks.data?.[String(c.id)]?.[sym]} holding={open.length ? (open[0].side as "long" | "short") : null} /></td>
+                    </tr>
+                    </Fragment>
+                  );
+                })}
                 </Fragment>
               );
             })}</tbody>

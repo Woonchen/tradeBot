@@ -66,7 +66,7 @@ async def tracked(s: AsyncSession) -> list[str]:
 
     bot = await load_bot_settings(s)
     syms = list(bot.symbols or [])
-    syms += [c.symbol for c in (await s.scalars(select(StrategyConfig).where(StrategyConfig.enabled.is_(True)))).all()]
+    syms += [t for c in (await s.scalars(select(StrategyConfig).where(StrategyConfig.enabled.is_(True)))).all() for t in c.symbols]
     return sorted({normalize_ticker(x) for x in syms} | {"BTCUSDT", "ETHUSDT"})
 
 

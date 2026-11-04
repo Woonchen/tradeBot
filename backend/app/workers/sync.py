@@ -95,7 +95,7 @@ class SyncWorkers:
         if target <= 0:
             return None
         strategies = (await s.scalars(select(StrategyConfig).where(
-            StrategyConfig.enabled.is_(True), StrategyConfig.mode == "live", StrategyConfig.market == "futures",
+            StrategyConfig.enabled.is_(True), StrategyConfig.market == "futures",
         ))).all()
         before = {lev for lev in {st.leverage or cfg.leverage for st in strategies} | {cfg.leverage} if lev > target}
         if not before:

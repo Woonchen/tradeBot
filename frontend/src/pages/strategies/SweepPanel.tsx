@@ -27,7 +27,7 @@ function axisValues(a: AxisDraft, spec: ParamSpec | undefined): number[] {
 }
 
 /** 參數穩健性掃描：一個或兩個數字參數的每個組合，在最近與更早兩段期間各回測一次，畫成熱圖。 */
-export function SweepPanel({ info, d, bars, sizing }: { info: StrategyInfo; d: Draft; bars: number; sizing: Sizing | null }) {
+export function SweepPanel({ info, d, symbol, bars, sizing }: { info: StrategyInfo; d: Draft; symbol: string; bars: number; sizing: Sizing | null }) {
   const numeric = info.params.filter((p) => p.type === "int" || p.type === "float");
   const [x, setX] = useState<AxisDraft | null>(numeric[0] ? defaultAxis(numeric[0]) : null);
   const [y, setY] = useState<AxisDraft | null>(null);
@@ -42,7 +42,7 @@ export function SweepPanel({ info, d, bars, sizing }: { info: StrategyInfo; d: D
     mutationFn: () => api<SweepResult>("/api/strategies/sweep", {
       method: "POST",
       body: JSON.stringify({
-        strategy: d.strategy, symbol: d.symbol, market: d.market, interval: d.interval,
+        strategy: d.strategy, symbol, market: d.market, interval: d.interval,
         params: cleanParams(info, d.params, d.market), bars, compare_earlier: true, enter_on_enable: d.enter_on_enable,
         ...(sizing ?? orderBody(d)), ...pyramidBody(d), x: { param: x!.param, values: xs }, ...(y ? { y: { param: y.param, values: ys } } : {}),
       }),

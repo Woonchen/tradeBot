@@ -2,9 +2,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, type BacktestResult, type BotSettings, type Market, type StrategyInfo } from "../../api/client";
 import { RuleBuilder } from "../../components/RuleBuilder";
-import { SymbolSelect } from "../../components/SymbolSelect";
+import { SymbolsField } from "../../components/SymbolSelect";
 import { fmtNum, SIZE_MODES, sizeLabel, sizeText } from "../../format";
-import { INTERVALS, BARS, approxDays, type Sizing, protectionText, NO_ORDER, orderBody, hasOrder, NO_PYRAMID, pyramidBody, pyramidText, type Draft, autoName, defaults, cleanParams, ParamField } from "./shared";
+import { INTERVALS, BARS, approxDays, type Sizing, protectionText, NO_ORDER, orderBody, hasOrder, NO_PYRAMID, pyramidBody, pyramidText, type Draft, autoName, defaults, cleanParams, ParamField, coin } from "./shared";
 import { BacktestView } from "./BacktestView";
 import { SweepPanel } from "./SweepPanel";
 
@@ -15,6 +15,8 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
   const [bars, setBars] = useState(5000);
   const [compare, setCompare] = useState(true);
   const [sizing, setSizing] = useState<Sizing | null>(null); // null = 照「設定」頁
+  const [btPick, setBtPick] = useState(initial.symbols[0]); // 回測一次測一個幣
+  const btSymbol = d.symbols.includes(btPick) ? btPick : d.symbols[0];
   const info = catalog.find((c) => c.key === d.strategy)!;
   const setSz = <K extends keyof Sizing>(k: K, v: Sizing[K]) => sizing && setSizing({ ...sizing, [k]: v });
 
@@ -22,7 +24,7 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
     mutationFn: (req: { compare: boolean }) => api<BacktestResult>("/api/strategies/backtest", {
       method: "POST",
       body: JSON.stringify({
-        strategy: d.strategy, symbol: d.symbol, market: d.market, interval: d.interval,
+        strategy: d.strategy, symbol: btSymbol, market: d.market, interval: d.interval,
         params: cleanParams(info, d.params, d.market), bars, compare_earlier: req.compare, enter_on_enable: d.enter_on_enable,
         ...(sizing ?? orderBody(d)), // 沒有另外自訂時，回測用這個策略的下單規則
         ...pyramidBody(d),
@@ -37,15 +39,18 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
     onSuccess: () => { qc.invalidateQueries({ queryKey: ["strategies"] }); onDone(); },
   });
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setD({ ...d, [k]: v });
-  // 改到既有策略的市場、交易對或週期時先確認：回測和儲存共用同一份表單，切去試回測後按儲存很容易誤改
+  // 改到既有策略的市場、週期，或拿掉幣時先確認：回測和儲存共用同一份表單，切去試回測後按儲存很容易誤改
+  const removed = initial.symbols.filter((s) => !d.symbols.includes(s));
   const keyChanges = d.id ? ([
-    ["市場", initial.market, d.market], ["交易對", initial.symbol, d.symbol], ["K 線週期", initial.interval, d.interval],
-  ] as const).filter(([, a, b]) => a !== b) : [];
+    ["市場", initial.market, d.market], ["K 線週期", initial.interval, d.interval],
+    ["幣種", initial.symbols.map(coin).join("、"), d.symbols.map(coin).join("、")],
+  ] as const).filter(([label, a, b]) => a !== b && (label !== "幣種" || removed.length > 0)) : [];
   const trySave = (enabled: boolean) => {
     if (keyChanges.length) {
       const zh = (v: string) => (v === "futures" ? "合約" : v === "spot" ? "現貨" : v);
       const lines = keyChanges.map(([label, a, b]) => `${label}：${zh(a)} → ${zh(b)}`).join("\n");
-      if (!confirm(`確定要修改策略「${initial.name}」的\n\n${lines}\n\n儲存後策略會重新開始觀察。如果只是想試回測，請按取消，回測不需要儲存。`)) return;
+      const why = removed.length ? `拿掉的幣（${removed.map(coin).join("、")}）如果有這個策略開的部位，不會自動平倉。` : "儲存後策略會重新開始觀察。";
+      if (!confirm(`確定要修改策略「${initial.name}」的\n\n${lines}\n\n${why}如果只是想試回測，請按取消，回測不需要儲存。`)) return;
     }
     save.mutate(enabled);
   };
@@ -66,13 +71,12 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
           <select value={d.strategy} onChange={(e) => {
             const next = catalog.find((c) => c.key === e.target.value)!;
             // 名稱還是自動產生的就跟著換，使用者改過就不動
-            const name = d.name === autoName(d.symbol, info.label, d.interval) ? autoName(d.symbol, next.label, d.interval) : d.name;
+            const name = d.name === autoName(info.label, d.interval) ? autoName(next.label, d.interval) : d.name;
             setD({ ...d, name, strategy: next.key, params: defaults(next) });
           }}>
             {catalog.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
           </select>
         </label>
-        <label className="field">交易對<SymbolSelect value={d.symbol} onChange={(v) => set("symbol", v)} width={200} /></label>
         <label className="field">市場
           <select value={d.market} onChange={(e) => set("market", e.target.value as Market)}>
             <option value="futures">合約</option><option value="spot">現貨（不做空）</option>
@@ -84,6 +88,10 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
           </select>
           <small>每根 K 棒收盤後判斷一次</small>
         </label>
+      </div>
+      <div className="field" style={{ marginTop: 12 }}>幣種
+        <SymbolsField value={d.symbols} onChange={(v) => set("symbols", v)} />
+        <small>同一組設定套用到這些幣：每個幣各自判斷、各自下單（下單金額是每個幣各自一筆）。同一個幣同時只能有一個啟用中的策略</small>
       </div>
       <p className="muted" style={{ margin: "14px 0 6px" }}>{info.description}</p>
       <div className="form-grid">
@@ -159,17 +167,6 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
           )}
         </div>
       </div>
-      <label className="field" style={{ maxWidth: 420, marginTop: 14 }}>執行方式
-        <select value={d.mode} onChange={(e) => set("mode", e.target.value as Draft["mode"])}>
-          <option value="live">實際下單</option>
-          <option value="shadow">影子模式（只記錄、不下單）</option>
-        </select>
-        <small>
-          {d.mode === "shadow"
-            ? "照常判斷，但只記錄虛擬交易：不送單、不佔用部位，同一個交易對可以同時跑好幾個影子策略。結果在下方「實際績效」"
-            : "照判斷真的下單；同一個交易對同時只能有一個實際下單的策略。改成影子模式不會平掉既有部位"}
-        </small>
-      </label>
       <label className="check" style={{ marginTop: 14 }}>
         <input type="checkbox" checked={d.enter_on_enable} onChange={(e) => set("enter_on_enable", e.target.checked)} />
         啟用時立即依目前判斷進場
@@ -180,6 +177,12 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
       <div className="bt-panel">
         <h2 style={{ margin: 0 }}>回測</h2>
         <div className="form-grid">
+          <label className="field">回測哪個幣
+            <select value={btSymbol} onChange={(e) => setBtPick(e.target.value)}>
+              {d.symbols.map((s) => <option key={s} value={s}>{s}</option>)}
+            </select>
+            <small>一次回測一個幣；全部幣一起看用下方「投資組合回測」</small>
+          </label>
           <label className="field">期間
             <select value={bars} onChange={(e) => setBars(Number(e.target.value))}>
               {BARS.map((b) => <option key={b} value={b}>最近 {b.toLocaleString()} 根（{approxDays(b, d.interval)}）</option>)}
@@ -242,7 +245,7 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
       </div>
       <div className="toolbar" style={{ marginTop: 16, marginBottom: 0 }}>
         <span className="muted" style={{ fontSize: 12 }}>
-          {d.mode === "shadow" ? "影子模式的虛擬交易同樣使用「設定」頁的下單規則（虛擬帳戶起始 10,000 USDT）。" : "實際下單使用「設定」頁的下單規則。"}
+          {custom ? "實際下單使用這個策略自訂的下單規則。" : "實際下單使用「設定」頁的下單規則。"}
           {d.enter_on_enable ? "啟用後第一次判斷就會照目前判斷進場。" : "啟用後會等策略判斷「改變」時才進場，不會立刻進場。"}
         </span>
         <span style={{ flex: 1 }} />
@@ -253,7 +256,7 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
       {backtest.isError && <p className="error-text">{(backtest.error as Error).message}</p>}
       {save.isError && <p className="error-text">{(save.error as Error).message}</p>}
       {backtest.data && <BacktestView result={backtest.data} compareRequested={backtest.variables?.compare ?? false} />}
-      <SweepPanel key={d.strategy} info={info} d={d} bars={bars} sizing={sizing} />
+      <SweepPanel key={d.strategy} info={info} d={d} symbol={btSymbol} bars={bars} sizing={sizing} />
     </div>
   );
 }

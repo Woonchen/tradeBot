@@ -8,7 +8,7 @@ import { fmtPct, fmtPrice, fmtSigned } from "../format";
 /** 工作站：有持倉（已用即時價格算好損益），或是啟用中的策略在等進場（待機） */
 export type ArenaItem =
   | { kind: "position"; key: string; position: Position; mark: number | null; pnl: number }
-  | { kind: "idle"; key: string; symbol: string; market: Market; strategies: { name: string; interval: string; shadow: boolean }[] };
+  | { kind: "idle"; key: string; symbol: string; market: Market; strategies: { name: string; interval: string }[] };
 
 /**
  * 「生產線」監控畫面：每個持倉是輸送帶上的一個工作站，即時報價像貨物一樣送進工作站。
@@ -425,7 +425,7 @@ function IdleCard({ item, width }: { item: Extract<ArenaItem, { kind: "idle" }>;
       </div>
       <div className="sc-wait">等待進場訊號</div>
       <div className="sc-row"><span className="muted">策略</span>
-        <span className="sc-name" title={item.strategies.map((x) => x.name).join("\n")}>{first.name}{first.shadow ? "（影子）" : ""}</span>
+        <span className="sc-name" title={item.strategies.map((x) => x.name).join("\n")}>{first.name}</span>
       </div>
       <div className="sc-row"><span className="muted">週期</span><span>{first.interval}{rest.length > 0 && ` · 另 ${rest.length} 個策略`}</span></div>
     </Link>

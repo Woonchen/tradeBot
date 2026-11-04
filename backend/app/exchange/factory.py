@@ -7,7 +7,7 @@ from .paper import PaperAdapter
 
 
 def build_market_data(cfg: Settings, adapters: dict[str, ExchangeAdapter]) -> dict[str, ExchangeAdapter]:
-    """分析用的行情（K 線、價格）：回測、策略判斷、影子模式、K 線圖都用這組。
+    """分析用的行情（K 線、價格）：回測、策略判斷、K 線圖都用這組。
 
     Demo 帳戶的合約 K 線收盤價跟真實市場幾乎一樣，但最高／最低價常有不存在的極端影線
     （800 天裡振幅 > 15% 的 K 棒 Demo 有 60 根、真實市場只有 4 根），會讓停損停利和用到高低價的

@@ -109,17 +109,21 @@ export interface ParamSpec {
   min: number | null; max: number | null; step: number | null; help: string;
 }
 export interface StrategyInfo { key: string; label: string; description: string; params: ParamSpec[] }
+/** 一個幣的執行狀態：bar_time = 最後處理的 K 棒（開盤時間），target = 當時的判斷 */
+export interface CoinState { target?: string | null; bar_time?: number | null; error?: string | null }
 export interface StrategyConfig {
-  id: number; name: string; strategy: string; symbol: string; market: Market; interval: string;
-  params: Record<string, any>; enabled: boolean; enter_on_enable: boolean; last_target: string | null;
-  /** live：真的下單；shadow：影子模式，只記錄虛擬交易 */
-  mode: "live" | "shadow";
+  id: number; name: string; strategy: string; market: Market; interval: string;
+  /** 套用到哪些幣（每個幣各自判斷、各自持倉） */
+  symbols: string[];
+  params: Record<string, any>; enabled: boolean; enter_on_enable: boolean;
+  /** 每個幣的執行狀態；沒有這個幣 = 還沒判斷過 */
+  states: Record<string, CoinState>;
   /** 這個策略自己的下單規則；null = 沿用「設定」頁 */
   size_mode: SizeMode | null; size_value: number | null; leverage: number | null;
   /** 加碼：每往有利方向走 pyramid_atr 個 ATR 加一份（首筆 × pyramid_frac），最多 pyramid_max 次；null = 不加碼 */
   pyramid_atr: number | null; pyramid_max: number | null; pyramid_frac: number | null;
   stop_loss_pct: number | null; take_profit_pct: number | null;
-  last_bar_time: number | null; last_run_at: string | null; last_error: string | null; created_at: string;
+  last_run_at: string | null; last_error: string | null; created_at: string;
   /** 最近一次啟用（或啟用中改了設定）的時間 */
   enabled_at: string | null;
 }

@@ -26,8 +26,9 @@ async def strategy_signal(ex, target, cid=1):
 
 async def setup(sf, last_target=None):
     async with sf() as s:
-        s.add(StrategyConfig(name="t", strategy="ma_trend", symbol="BTCUSDT", market="futures", interval="4h",
-                             params={}, enabled=True, last_target=last_target, last_bar_time=1000))
+        s.add(StrategyConfig(name="t", strategy="ma_trend", symbols=["BTCUSDT"], market="futures", interval="4h",
+                             params={}, enabled=True,
+                             states={"BTCUSDT": {"target": last_target, "bar_time": 1000}} if last_target else {}))
         await s.commit()
 
 

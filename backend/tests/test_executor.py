@@ -21,9 +21,10 @@ class FakeAdapter(ExchangeAdapter):
         self.orders = []
 
     async def resolve_symbol(self, raw):
-        if "BTC" not in raw.upper():
+        base = next((b for b in ("BTC", "ETH", "SOL", "XRP") if b in raw.upper()), None)
+        if base is None:
             raise UnknownSymbol(raw)
-        return "BTC/USDT" if self.market == "spot" else "BTC/USDT:USDT"
+        return f"{base}/USDT" if self.market == "spot" else f"{base}/USDT:USDT"
 
     def amount_to_precision(self, symbol, qty):
         return math.floor(qty * 1000 + 1e-9) / 1000  # 跟交易所一樣無條件捨去到 0.001
