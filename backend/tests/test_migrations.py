@@ -183,3 +183,46 @@ async def test_0013_merges_coins_and_removes_shadows(tmp_path):
     assert raws == [{"strategy_id": 1}, {}]  # 舊訊號改指向合併後的策略，績效不分家
     assert "shadow_trades" not in tables
     await engine.dispose()
+
+
+async def test_0014_backfills_position_owner(tmp_path):
+    """部位補上開倉的策略：開倉那筆成交是策略送的才有，手動開的留空。"""
+    from alembic import command
+    from alembic.config import Config
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'm.db'}")
+
+    def to_0013(conn):
+        cfg = Config()
+        cfg.set_main_option("script_location", "app/migrations")
+        cfg.attributes["connection"] = conn
+        command.upgrade(cfg, "0013")
+
+    async with engine.begin() as conn:
+        await conn.run_sync(to_0013)
+        await conn.execute(text(
+            "INSERT INTO signals (id, received_at, source, strategy, ticker, market, action, target, dedupe_key, "
+            "raw_payload, status) VALUES "
+            "(1, '2026-11-01', 'strategy', 's', 'BTCUSDT', 'futures', 'long', 'long', 'a', '{\"strategy_id\": 7}', 'executed'),"
+            "(2, '2026-11-01', 'manual', '', 'BTCUSDT', 'futures', 'long', 'long', 'b', '{}', 'executed'),"
+            "(3, '2026-11-02', 'manual', '', 'BTCUSDT', 'futures', 'close', 'flat', 'c', '{}', 'executed')"
+        ))
+        await conn.execute(text(
+            "INSERT INTO positions (id, symbol, market, side, qty, entry_price, unrealized_pnl, realized_pnl, leverage, "
+            "native_protection, adds, opened_at) VALUES "
+            "(1, 'BTC/USDT:USDT', 'futures', 'long', 1, 100, 0, 0, 3, 0, 0, '2026-11-01'),"
+            "(2, 'BTC/USDT:USDT', 'futures', 'long', 1, 100, 0, 0, 3, 0, 0, '2026-11-01')"
+        ))
+        await conn.execute(text(
+            "INSERT INTO trades (signal_id, position_id, symbol, market, side, intent, price, qty, fee, fee_asset, "
+            "fee_usdt, realized_pnl, executed_at) VALUES "
+            "(1, 1, 'BTC/USDT:USDT', 'futures', 'buy', 'open_long', 100, 1, 0, 'USDT', 0, 0, '2026-11-01'),"
+            "(3, 1, 'BTC/USDT:USDT', 'futures', 'sell', 'close_long', 100, 1, 0, 'USDT', 0, 0, '2026-11-02'),"
+            "(2, 2, 'BTC/USDT:USDT', 'futures', 'buy', 'open_long', 100, 1, 0, 'USDT', 0, 0, '2026-11-01')"
+        ))
+    async with engine.begin() as conn:
+        await conn.run_sync(migrate.upgrade)
+    async with engine.connect() as conn:
+        rows = (await conn.execute(text("SELECT id, strategy_id FROM positions ORDER BY id"))).all()
+    assert [tuple(r) for r in rows] == [(1, 7), (2, None)]
+    await engine.dispose()

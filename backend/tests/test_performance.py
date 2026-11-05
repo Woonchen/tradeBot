@@ -72,31 +72,29 @@ async def client(env):  # noqa: F811
     return TestClient(app), sf
 
 
-def body(name, symbol="BTCUSDT", market="futures", enabled=True, symbols=None):
+def body(name, symbol="BTCUSDT", market="futures", enabled=True, symbols=None, leverage=None):
     return {"name": name, "strategy": "ema_cross", "symbols": symbols or [symbol], "market": market, "interval": "15m",
-            "params": {}, "enabled": enabled}
+            "params": {}, "enabled": enabled, "leverage": leverage}
 
 
-async def test_only_one_enabled_strategy_per_symbol(client):
+async def test_strategies_can_share_a_coin_with_the_same_leverage(client):
     c, _ = client
     assert c.post("/api/strategies", json=body("a")).status_code == 200
-    r = c.post("/api/strategies", json=body("b", symbol="btcusdt.p"))  # 同一個交易對的不同寫法也算
-    assert r.status_code == 409 and "「a」" in r.json()["detail"]
-    assert c.post("/api/strategies", json=body("b", enabled=False)).status_code == 200  # 停用狀態可以存
-    assert c.put("/api/strategies/2", json=body("b")).status_code == 409  # 啟用就擋
-    assert c.post("/api/strategies", json=body("c", market="spot")).status_code == 200  # 現貨是另一個部位
-    assert c.put("/api/strategies/1", json=body("a2")).status_code == 200  # 自己改名不會跟自己衝突
-    assert c.put("/api/strategies/1", json=body("a2", enabled=False)).status_code == 200
-    assert c.put("/api/strategies/2", json=body("b")).status_code == 200  # 原本的停用後就可以
+    assert c.post("/api/strategies", json=body("b", symbol="btcusdt.p")).status_code == 200  # 同一個幣、同樣槓桿：可以
+    r = c.post("/api/strategies", json=body("c", leverage=7))  # 設定頁預設 2 倍
+    assert r.status_code == 409 and "槓桿" in r.json()["detail"] and "「a」" in r.json()["detail"]
+    assert c.post("/api/strategies", json=body("c", leverage=7, enabled=False)).status_code == 200  # 停用狀態可以存
+    assert c.post("/api/strategies", json=body("d", market="spot", leverage=7)).status_code == 200  # 現貨不看槓桿
+    assert c.put("/api/strategies/1", json=body("a2", leverage=2)).status_code == 200  # 明寫 2 倍 = 預設，一樣
 
 
 async def test_one_strategy_runs_on_several_coins(client):
     c, sf = client
     d = c.post("/api/strategies", json=body("trend", symbols=["btcusdt", "ETHUSDT.P", "BTCUSDT"])).json()
     assert d["symbols"] == ["BTCUSDT", "ETHUSDT"]  # 統一寫法、去掉重複
-    r = c.post("/api/strategies", json=body("other", symbols=["SOLUSDT", "ETHUSDT"]))
-    assert r.status_code == 409 and "ETHUSDT" in r.json()["detail"]  # 任何一個幣重疊都擋
-    assert c.post("/api/strategies", json=body("other", symbols=["SOLUSDT"])).status_code == 200
+    r = c.post("/api/strategies", json=body("other", symbols=["SOLUSDT", "ETHUSDT"], leverage=5))
+    assert r.status_code == 409 and "ETHUSDT" in r.json()["detail"]  # 任何一個重疊的幣槓桿不同都擋
+    assert c.post("/api/strategies", json=body("other", symbols=["SOLUSDT"], leverage=5)).status_code == 200
 
     async with sf() as s:
         cfg = await s.get(StrategyConfig, d["id"])

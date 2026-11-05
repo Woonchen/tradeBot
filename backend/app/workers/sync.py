@@ -135,16 +135,37 @@ class SyncWorkers:
                                 "log", level="warn", category="system",
                                 message=f"交易所上有 {r.symbol} {r.side} {r.qty} 的部位不是機器人開的，不會被管理",
                             )
+                    shared = {}  # 交易對 → 帳本上的部位（好幾個策略同時持有同一個幣時有好幾個）
+                    for p in ledger:
+                        shared.setdefault(p.symbol, []).append(p)
                     for p in ledger:
                         r = by_symbol.get(p.symbol)
                         if r is None:
+                            # 交易所上整個交易對都沒部位了（強平、在交易所手動平倉）：每個策略的部位都平掉
                             await self._external_close(s, adapter, p, prices.get(p.symbol, p.mark_price or p.entry_price))
                         else:
                             p.mark_price = r.mark_price or prices.get(p.symbol)
-                            p.unrealized_pnl = r.unrealized_pnl
+                            if len(shared[p.symbol]) == 1:
+                                p.unrealized_pnl = r.unrealized_pnl
+                            elif p.mark_price:  # 交易所的未實現損益是合計：各自照自己的成本算
+                                p.unrealized_pnl = (p.mark_price - p.entry_price) * p.qty * (1 if p.side == "long" else -1)
                             p.liquidation_price = r.liquidation_price
                             p.leverage = r.leverage or p.leverage
                         changed = True
+                    for sym, ps in shared.items():
+                        r = by_symbol.get(sym)
+                        recorded = sum(p.qty for p in ps)
+                        key = f"qty:{market}:{sym}"
+                        if r is not None and abs(r.qty - recorded) > recorded * 0.01:
+                            if key not in self._warned:
+                                self._warned.add(key)
+                                await self.bus.emit(
+                                    "log", level="warn", category="system",
+                                    message=f"交易所上 {sym} 的部位數量 {r.qty} 跟帳本合計 {recorded:g}"
+                                    f"（{len(ps)} 個部位）不一致，請到交易所確認",
+                                )
+                        else:
+                            self._warned.discard(key)
                 else:
                     for p in ledger:
                         mark = prices.get(p.symbol)

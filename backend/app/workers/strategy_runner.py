@@ -9,7 +9,7 @@ import time
 
 from sqlalchemy import select
 
-from ..engine.executor import Executor, get_open_position
+from ..engine.executor import Executor, get_open_position, open_positions
 from ..engine.performance import owner_of
 from ..engine.risk import load_bot_settings
 from ..exchange.base import UnknownSymbol, normalize_ticker
@@ -131,7 +131,7 @@ class StrategyRunner:
             enter = cfg.enter_on_enable and target != "flat"
             if enter:
                 async with self.ex.sf() as s:
-                    pos = await get_open_position(s, symbol, cfg.market)
+                    pos = await get_open_position(s, symbol, cfg.market, cfg.id)
                 enter = pos is None or pos.side != target
             await self.bus.emit(
                 "strategy", cfg.to_dict(), category="signal",
@@ -149,7 +149,7 @@ class StrategyRunner:
             if target == "flat":
                 # 策略啟用時不會跟著進場，之後判斷轉回空手時帳上可能根本沒有部位，送出去也只會被拒絕
                 async with self.ex.sf() as s:
-                    pos = await get_open_position(s, symbol, cfg.market)
+                    pos = await get_open_position(s, symbol, cfg.market, cfg.id)
                 if pos is None:
                     await self.bus.emit(
                         "strategy", cfg.to_dict(), category="signal",
@@ -181,7 +181,7 @@ class StrategyRunner:
         if cfg.pyramid_atr is None or target == "flat":
             return
         async with self.ex.sf() as s:
-            pos = await get_open_position(s, symbol, cfg.market)
+            pos = await get_open_position(s, symbol, cfg.market, cfg.id)
             if pos is None or pos.side != target or (pos.adds or 0) >= (cfg.pyramid_max or 0):
                 return
             if owner_of(await opening_signal(s, pos.id)) != ("strategy", cfg.id):
@@ -231,7 +231,7 @@ class StrategyRunner:
             last = await last_signal(s, cfg.id, ticker)
             if last is not None and last.status == "accepted":  # 還在處理中
                 return
-            pos = await get_open_position(s, symbol, cfg.market)
+            pos = await get_open_position(s, symbol, cfg.market, cfg.id)
             target = cfg.target(ticker)
 
             if target == "flat":
@@ -245,14 +245,14 @@ class StrategyRunner:
                     return
                 if pos is not None and pos.side == target:
                     return
-                if pos is None and await holding_on_exchange(adapter, symbol):
+                if pos is None and await unrecorded_on_exchange(s, adapter, symbol):
                     # 上次可能其實有成交（例如逾時），只是帳本沒記到：不重試，避免開出第二個部位
                     key = (cfg.id, "held", last.id)
                     if key not in self._retries:
                         self._retries[key] = 1
                         await self.bus.emit(
                             "strategy", cfg.to_dict(), level="error", category="system", notify=True,
-                            message=f"策略「{cfg.name}」上次開倉沒有成功，但交易所上已經有 {symbol} 的部位，"
+                            message=f"策略「{cfg.name}」上次開倉沒有成功，但交易所上 {symbol} 的部位比帳本記的多，"
                             "可能其實有成交。為避免重複開倉不自動重試，請到交易所確認",
                         )
                     return
@@ -295,14 +295,19 @@ async def opening_signal(s, position_id: int) -> Signal | None:
     return await s.get(Signal, t.signal_id) if t and t.signal_id else None
 
 
-async def holding_on_exchange(adapter, symbol: str) -> bool:
-    """交易所上這個交易對是否已有部位（合約看持倉；現貨看有沒有超過最小下單金額的幣）。"""
+async def unrecorded_on_exchange(s, adapter, symbol: str) -> bool:
+    """交易所上這個交易對的部位是否比帳本記的（所有策略的部位合計）多出至少最小下單金額。
+    合約看持倉數量；現貨看幣的數量。同一個幣有其他策略在持倉時，只看多出來的部分。"""
+    recorded = sum(p.qty for p in await open_positions(s, symbol, adapter.market))
+    price = await adapter.fetch_price(symbol)
     remote = await adapter.fetch_positions()
     if remote is not None:
-        return any(p.symbol == symbol and p.qty > 0 for p in remote)
-    wallet = await adapter.fetch_wallet()
-    base = adapter.base_asset(symbol)
-    return any(a.asset == base and a.usdt_value >= adapter.min_notional(symbol) for a in wallet.assets)
+        held = sum(p.qty for p in remote if p.symbol == symbol)
+    else:
+        wallet = await adapter.fetch_wallet()
+        base = adapter.base_asset(symbol)
+        held = sum(a.free + a.locked for a in wallet.assets if a.asset == base)
+    return (held - recorded) * price >= adapter.min_notional(symbol)
 
 
 def pyramid_due(candles, side: str, ref: float, k: float) -> float | None:

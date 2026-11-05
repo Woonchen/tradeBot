@@ -105,6 +105,8 @@ class Position(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     symbol: Mapped[str] = mapped_column(String(40), index=True)
     market: Mapped[str] = mapped_column(String(10))
+    # 開這個部位的策略；None = TradingView、手動或外部。同一個幣可以有好幾個策略各自的部位，交易所上的部位是它們的合計
+    strategy_id: Mapped[int | None] = mapped_column(Integer, index=True)
     side: Mapped[str] = mapped_column(String(5))  # long / short
     qty: Mapped[float] = mapped_column(Float)
     entry_price: Mapped[float] = mapped_column(Float)

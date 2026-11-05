@@ -124,8 +124,10 @@ async def test_runner_adds_when_price_moves_k_atr(env, monkeypatch):  # noqa: F8
         adds = (await s.scalars(select(Signal).where(Signal.action == "add"))).all()
     assert [x.status for x in adds] == ["executed", "executed"]
 
-    # 別人開的部位不加碼
-    await run(ex, source="manual", ticker="BTCUSDT", market="futures", action="flat", target="flat")
+    # 別人開的部位不加碼：手動平掉策略的部位、再手動開一個（策略的判斷還是多）
+    await run(ex, source="manual", ticker="BTCUSDT", market="futures", action="close", target="flat",
+              raw={"position_id": pos.id})
     await run(ex, source="manual", ticker="BTCUSDT", market="futures", action="long", target="long")
     await step(140)
-    assert (await open_pos(sf)).adds == 0
+    manual = await open_pos(sf)
+    assert manual.strategy_id is None and manual.adds == 0

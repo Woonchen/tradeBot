@@ -119,22 +119,25 @@ async def _validate_config(body: StrategyBody, ex: Executor) -> None:
         await _resolve(ex, body.market, t)
 
 
-async def _check_one_per_symbol(s: AsyncSession, body: StrategyBody, config_id: int | None = None):
-    """同一個交易對（同一個市場）同時只能有一個啟用中的策略。
+async def _check_shared_symbols(s: AsyncSession, body: StrategyBody, config_id: int | None = None):
+    """好幾個啟用中的合約策略跑同一個幣時，槓桿要一樣。
 
-    機器人每個交易對只有一個部位，兩個策略會共用它、互相平倉，回測和實際結果都會失真。
+    每個策略在同一個幣上有自己的部位，但交易所上同一個交易對只有一個槓桿設定，
+    槓桿不同時後開的部位會被迫用先開的槓桿，跟回測不一樣。
     """
-    if not body.enabled:
+    if not body.enabled or body.market != "futures":
         return
+    bot = await load_bot_settings(s)
+    lev = body.leverage or bot.leverage
     q = select(StrategyConfig).where(StrategyConfig.enabled.is_(True), StrategyConfig.market == body.market)
     for other in (await s.scalars(q)).all():
         clash = [t for t in body.symbols if t in other.symbols]
-        if other.id != config_id and clash:
+        other_lev = other.leverage or bot.leverage
+        if other.id != config_id and clash and other_lev != lev:
             raise HTTPException(
                 409,
-                f"「{other.name}」已經在 {'、'.join(clash)}（{'合約' if body.market == 'futures' else '現貨'}）上啟用。"
-                "同一個交易對同時只能有一個啟用中的策略，否則它們會共用同一個部位、互相平倉；"
-                "請先停用它，或從其中一個策略拿掉這個幣",
+                f"「{other.name}」也在 {'、'.join(clash)} 上啟用，槓桿是 {other_lev} 倍，這個策略是 {lev} 倍。"
+                "同一個幣在交易所上只有一個槓桿設定，跑同一個幣的策略槓桿要一樣",
             )
 
 
@@ -189,7 +192,7 @@ async def list_configs(s: AsyncSession = Depends(get_session)):
 @router.post("")
 async def create_config(body: StrategyBody, s: AsyncSession = Depends(get_session), ex: Executor = Depends(get_executor)):
     await _validate_config(body, ex)
-    await _check_one_per_symbol(s, body)
+    await _check_shared_symbols(s, body)
     cfg = StrategyConfig(**body.model_dump(), states={})
     if cfg.enabled:
         cfg.enabled_at = utcnow()
@@ -210,7 +213,7 @@ async def update_config(
     if not cfg:
         raise HTTPException(404)
     await _validate_config(body, ex)
-    await _check_one_per_symbol(s, body, config_id)
+    await _check_shared_symbols(s, body, config_id)
     # 只改名稱、開關、幣種或下單金額不算改了判斷邏輯，不必重新開始觀察（新加的幣從頭觀察，其他幣照舊）
     changed_logic = any(
         getattr(cfg, k) != v

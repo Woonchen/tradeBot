@@ -57,7 +57,8 @@ async def close_position(position_id: int, s: AsyncSession = Depends(get_session
     p = await s.get(Position, position_id)
     if not p or p.closed_at:
         raise HTTPException(404, "部位不存在或已平倉")
-    sig, _ = await ex.submit(source="manual", ticker=p.symbol, market=p.market, action="close", target="flat")
+    sig, _ = await ex.submit(source="manual", ticker=p.symbol, market=p.market, action="close", target="flat",
+                             raw={"position_id": p.id})
     return {"signal_id": sig.id}
 
 

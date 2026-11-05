@@ -91,7 +91,7 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
       </div>
       <div className="field" style={{ marginTop: 12 }}>幣種
         <SymbolsField value={d.symbols} onChange={(v) => set("symbols", v)} />
-        <small>同一組設定套用到這些幣：每個幣各自判斷、各自下單（下單金額是每個幣各自一筆）。同一個幣同時只能有一個啟用中的策略</small>
+        <small>同一組設定套用到這些幣：每個幣各自判斷、各自下單（下單金額是每個幣各自一筆）。其他策略也在跑的幣，槓桿要跟它們一樣</small>
       </div>
       <p className="muted" style={{ margin: "14px 0 6px" }}>{info.description}</p>
       <div className="form-grid">

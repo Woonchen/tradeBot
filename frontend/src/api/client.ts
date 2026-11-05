@@ -16,6 +16,8 @@ export interface Trade {
 export type ExitReason = "stop" | "take_profit" | "signal" | "manual" | "risk" | "liquidation" | "external";
 export interface Position {
   id: number; symbol: string; market: Market; side: "long" | "short"; qty: number; entry_price: number;
+  /** 開倉的策略 id；TradingView、手動或外部是 null */
+  strategy_id: number | null;
   mark_price: number | null; unrealized_pnl: number; realized_pnl: number; leverage: number;
   liquidation_price: number | null; stop_price: number | null; take_profit_price: number | null;
   native_protection: boolean; opened_at: string; closed_at: string | null;

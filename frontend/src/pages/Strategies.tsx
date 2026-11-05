@@ -92,7 +92,7 @@ export function Strategies() {
           </div>
         )}
         <p className="muted" style={{ fontSize: 12, marginBottom: 0 }}>
-          一個策略可以套用到好幾個幣，每個幣各自判斷、各自持倉；同一個幣同時只能有一個啟用中的策略。
+          一個策略可以套用到好幾個幣，每個幣各自判斷、各自持倉；好幾個策略也可以跑同一個幣，各自有自己的部位（槓桿要一樣、不能一多一空）。
           「目前判斷」是每個幣最後一根收盤 K 棒的計算結果，判斷改變時才會下單。策略下單同樣受 Bot 啟用開關、每日虧損上限、停損停利等設定控制。
           自己寫新策略：在 backend/app/strategies/ 新增 Python 檔（參考 ema_cross.py），重新部署後會自動出現在這裡。
         </p>

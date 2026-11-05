@@ -22,10 +22,35 @@ INTENT_ZH = {"open_long": "開多", "close_long": "平多", "open_short": "開�
              "add_long": "加碼多", "add_short": "加碼空"}
 
 
-async def get_open_position(s: AsyncSession, symbol: str, market: str) -> Position | None:
-    return await s.scalar(
+async def open_positions(s: AsyncSession, symbol: str, market: str) -> list[Position]:
+    """這個交易對所有持倉中的部位（每個策略各一個；TradingView／手動的 strategy_id 是 None）。"""
+    return list((await s.scalars(
         select(Position).where(Position.symbol == symbol, Position.market == market, Position.closed_at.is_(None))
-    )
+        .order_by(Position.id)
+    )).all())
+
+
+async def get_open_position(s: AsyncSession, symbol: str, market: str, strategy_id: int | None) -> Position | None:
+    """這個策略（None = TradingView／手動）在這個交易對持倉中的部位。"""
+    return next((p for p in await open_positions(s, symbol, market) if p.strategy_id == strategy_id), None)
+
+
+def signal_owner(sig: Signal | None) -> int | None:
+    """訊號是哪個策略送的（部位的 strategy_id）；不是策略送的回傳 None。"""
+    sid = (sig.raw_payload or {}).get("strategy_id") if sig and sig.source == "strategy" else None
+    return sid if isinstance(sid, int) else None
+
+
+async def signal_position(s: AsyncSession, sig: Signal | None, symbol: str, market: str) -> tuple[Position | None, int | None]:
+    """訊號要處理的部位和它的擁有者：指定了 position_id（停損停利、手動平倉）就是那個部位，否則是送訊號的策略自己的部位。"""
+    pid = (sig.raw_payload or {}).get("position_id") if sig else None
+    if isinstance(pid, int):
+        p = await s.get(Position, pid)
+        if p and p.closed_at is None and p.symbol == symbol and p.market == market:
+            return p, p.strategy_id
+        return None, None
+    owner = signal_owner(sig)
+    return await get_open_position(s, symbol, market, owner), owner
 
 
 class Executor:
@@ -152,9 +177,10 @@ class Executor:
         if sig.market == "spot" and sig.target == "short":
             raise Reject("現貨無法做空")
 
-        pos = await get_open_position(s, symbol, sig.market)
+        pos, owner = await signal_position(s, sig, symbol, sig.market)
+        others = [p for p in await open_positions(s, symbol, sig.market) if p is not pos]
         current = pos.side if pos else "flat"
-        if sig.action == "add":  # 加碼：對同方向的既有部位加一份
+        if sig.action == "add":  # 加碼：對同方向的既有部位加一份（只加這個策略自己的部位）
             if pos is None or pos.side != sig.target:
                 raise Reject(f"沒有{sig.target}部位可以加碼（目前 {current}）")
             if blocked:
@@ -166,6 +192,9 @@ class Executor:
             raise Reject(f"目前部位已經是 {current}，不需動作")
 
         opening = sig.target != "flat"
+        if opening and (clash := next((p for p in others if p.side != sig.target), None)):
+            # 交易所上同一個幣只有一個淨部位：一邊多一邊空會互相抵銷，停損和帳本都會亂掉
+            raise Reject(f"{symbol} 已經有另一個策略的 {clash.side} 部位，不能同時開反方向的部位")
         if opening and blocked:
             if pos is None:
                 raise Reject(blocked)
@@ -210,7 +239,7 @@ class Executor:
         ids = []
         for p in positions:
             sig, _ = await self.submit(source="manual", ticker=p.symbol, market=p.market, action="close", target="flat",
-                                       raw={"reason": reason})
+                                       raw={"reason": reason, "position_id": p.id})
             ids.append(sig.id)
         return ids
 
@@ -231,15 +260,45 @@ class Executor:
                 message=f"{pos.symbol} 剩餘數量低於最小下單單位，直接標記為已平倉",
             )
             return
-        await adapter.cancel_protection(pos.symbol)
-        await self._place(
-            s, sig, adapter, pos.symbol, "sell" if pos.side == "long" else "buy", qty,
-            intent=f"close_{pos.side}", reduce_only=adapter.market == "futures", leverage=pos.leverage,
-        )
+        await adapter.cancel_protection(pos.symbol)  # 交易所的保護單是整個交易對的：先全部撤掉，平倉後再替剩下的部位重掛
+        try:
+            await self._place(
+                s, sig, adapter, pos.symbol, "sell" if pos.side == "long" else "buy", qty,
+                intent=f"close_{pos.side}", reduce_only=adapter.market == "futures", leverage=pos.leverage,
+            )
+        finally:
+            await self._protect(s, sig, adapter, pos.symbol)
 
     async def _strategy_of(self, s: AsyncSession, sig: Signal) -> StrategyConfig | None:
-        strategy_id = (sig.raw_payload or {}).get("strategy_id") if sig.source == "strategy" else None
-        return await s.get(StrategyConfig, strategy_id) if isinstance(strategy_id, int) else None
+        strategy_id = signal_owner(sig)
+        return await s.get(StrategyConfig, strategy_id) if strategy_id is not None else None
+
+    async def _protect(self, s: AsyncSession, sig: Signal, adapter: ExchangeAdapter, symbol: str):
+        """依這個交易對目前的部位重掛停損停利。
+
+        交易所的條件單是整個交易對共用的（撤單只能全部撤），所以：
+        - 只有一個部位：照它的停損停利價掛在交易所（掛不上時改軟體監控）
+        - 好幾個策略各有部位：撤掉交易所的保護單，全部改軟體監控（每個部位照自己的停損停利價平自己的數量）
+        """
+        positions = [p for p in await open_positions(s, symbol, adapter.market) if p.stop_price or p.take_profit_price]
+        if not positions:
+            return
+        await adapter.cancel_protection(symbol)
+        if len(await open_positions(s, symbol, adapter.market)) == 1:
+            p = positions[0]
+            p.native_protection = await adapter.place_protection(symbol, p.side, p.qty, p.stop_price, p.take_profit_price)
+            where = "交易所" if p.native_protection else "軟體監控"
+        else:
+            for p in positions:
+                p.native_protection = False
+            where = "軟體監控（同一個幣有好幾個策略的部位）"
+        await s.commit()
+        for p in positions:
+            await self.bus.emit(
+                "position_update", p.to_dict(), category="order", signal_id=sig.id,
+                message=f"{symbol} 設定保護（{where}）：停損 {p.stop_price and round(p.stop_price, 6)} / "
+                f"停利 {p.take_profit_price and round(p.take_profit_price, 6)}",
+            )
 
     async def _size(self, adapter: ExchangeAdapter, cfg, lev: int, symbol: str, frac: float = 1.0) -> tuple[float, float]:
         """依下單規則算 (價格, 數量)；frac = 這次是首筆的幾份（加碼用）。"""
@@ -268,24 +327,21 @@ class Executor:
         filled = await self._place(s, sig, adapter, symbol, side, qty, intent=f"add_{pos.side}", leverage=lev)
         if not filled:
             return
-        pos = await get_open_position(s, symbol, adapter.market)
-        if pos and (pos.stop_price or pos.take_profit_price):
-            # 平均成本變了、數量變多：停損停利以新的平均成本重算，交易所上的保護單換成整個部位的數量
-            stop, tp = protection_prices(pos.side, pos.entry_price, cfg.stop_loss_pct, cfg.take_profit_pct)
-            await adapter.cancel_protection(symbol)
-            pos.stop_price, pos.take_profit_price = stop, tp
-            pos.native_protection = await adapter.place_protection(symbol, pos.side, pos.qty, stop, tp)
-            await s.commit()
-            await self.bus.emit(
-                "position_update", pos.to_dict(), category="order", signal_id=sig.id,
-                message=f"{symbol} 加碼後重設保護：停損 {stop and round(stop, 6)} / 停利 {tp and round(tp, 6)}",
-            )
+        await s.refresh(pos)
+        if pos.closed_at is None and (pos.stop_price or pos.take_profit_price):
+            # 平均成本變了、數量變多：停損停利以新的平均成本重算，保護單換成整個部位的數量
+            pos.stop_price, pos.take_profit_price = protection_prices(
+                pos.side, pos.entry_price, cfg.stop_loss_pct, cfg.take_profit_pct)
+            await self._protect(s, sig, adapter, symbol)
 
     async def _open_position(self, s: AsyncSession, sig: Signal, adapter: ExchangeAdapter, bot, symbol: str):
         # 策略送來的訊號用策略自己的下單規則（沒填的沿用設定頁）
         strategy = await self._strategy_of(s, sig)
         cfg = order_rules(bot, strategy)
         lev = cfg.leverage if adapter.market == "futures" else 1
+        others = await open_positions(s, symbol, adapter.market)
+        if others and adapter.market == "futures":
+            lev = others[0].leverage  # 交易所上同一個幣只有一個槓桿：跟已經在持倉的部位一樣
         price, qty = await self._size(adapter, cfg, lev, symbol)
         if adapter.market == "futures":
             await adapter.prepare_futures(symbol, lev, cfg.margin_mode)
@@ -295,17 +351,13 @@ class Executor:
         if not filled:
             return
 
-        pos = await get_open_position(s, symbol, adapter.market)
+        pos, _ = await signal_position(s, sig, symbol, adapter.market)
+        if pos is None:
+            return
         stop, tp = protection_prices(pos.side, pos.entry_price, cfg.stop_loss_pct, cfg.take_profit_pct)
         if stop or tp:
             pos.stop_price, pos.take_profit_price = stop, tp
-            pos.native_protection = await adapter.place_protection(symbol, pos.side, pos.qty, stop, tp)
-            await s.commit()
-            where = "交易所" if pos.native_protection else "軟體監控"
-            await self.bus.emit(
-                "position_update", pos.to_dict(), category="order", signal_id=sig.id,
-                message=f"{symbol} 設定保護（{where}）：停損 {stop and round(stop, 6)} / 停利 {tp and round(tp, 6)}",
-            )
+            await self._protect(s, sig, adapter, symbol)
 
     # ------------------------------------------------------------------ 下單與成交
     async def _place(
@@ -378,7 +430,8 @@ class Executor:
         if order.market == "spot" and order.side == "buy" and res.fee_asset == base:
             ledger_qty = qty - res.fee  # 現貨買入時手續費從收到的幣扣
 
-        pos = await get_open_position(s, order.symbol, order.market)
+        sig = await s.get(Signal, order.signal_id) if order.signal_id else None
+        pos, owner = await signal_position(s, sig, order.symbol, order.market)
         state = LedgerState(pos.side, pos.qty, pos.entry_price) if pos else LedgerState(None)
         new, realized = apply_fill(state, order.side, ledger_qty, price)
 
@@ -396,12 +449,11 @@ class Executor:
             pos.realized_pnl += realized
             pos.unrealized_pnl = 0
             pos.closed_at = utcnow()
-            sig = await s.get(Signal, order.signal_id) if order.signal_id else None
             pos.exit_reason = exit_reason_of(sig.source, sig.strategy, sig.raw_payload) if sig else "external"
             closed, pos = pos, None
         if new.side and not is_dust:
             if pos is None:
-                pos = Position(symbol=order.symbol, market=order.market, leverage=order.leverage or 1)
+                pos = Position(symbol=order.symbol, market=order.market, leverage=order.leverage or 1, strategy_id=owner)
                 s.add(pos)
             pos.side, pos.qty, pos.entry_price, pos.mark_price = new.side, new.qty, new.entry, price
             pos.realized_pnl = (pos.realized_pnl or 0) + realized

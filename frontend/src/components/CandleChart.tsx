@@ -125,7 +125,9 @@ export function CandleChart({ symbol, market, interval, onSelectBar }: Props) {
     enabled: !!resolved,
   });
   const positions = useQuery({ queryKey: ["positions", "open"], queryFn: () => api<Position[]>("/api/positions") });
-  const position = positions.data?.find((p) => p.symbol === resolved && p.market === market);
+  // 同一個幣可能有好幾個策略各自的部位：每個都畫線
+  const held = useMemo(() => (positions.data ?? []).filter((p) => p.symbol === resolved && p.market === market), [positions.data, resolved, market]);
+  const position = held[0];
 
   // 建立圖表（顏色改變時重建）
   useEffect(() => {
@@ -425,15 +427,17 @@ export function CandleChart({ symbol, market, interval, onSelectBar }: Props) {
     if (!s) return;
     linesRef.current.forEach((l) => s.removePriceLine(l));
     linesRef.current = [];
-    if (!position) return;
     const add = (price: number | null, color: string, title: string, style = LineStyle.Dashed) => {
       if (price) linesRef.current.push(s.createPriceLine({ price, color, lineWidth: 2, lineStyle: style, axisLabelVisible: true, title }));
     };
-    add(position.entry_price, colors.series1, `開倉 ${position.side === "long" ? "多" : "空"}`, LineStyle.Solid);
-    add(position.stop_price, colors.down, "停損");
-    add(position.take_profit_price, colors.up, "停利");
-    add(position.liquidation_price, colors.warn, "強平", LineStyle.Dotted);
-  }, [position, colors, klines.data]);
+    for (const p of held) {
+      const who = held.length > 1 ? `${p.owner ?? "手動"} ` : "";
+      add(p.entry_price, colors.series1, `${who}開倉 ${p.side === "long" ? "多" : "空"}`, LineStyle.Solid);
+      add(p.stop_price, colors.down, `${who}停損`);
+      add(p.take_profit_price, colors.up, `${who}停利`);
+    }
+    if (position) add(position.liquidation_price, colors.warn, "強平", LineStyle.Dotted); // 同一個幣共用一個強平價
+  }, [held, position, colors, klines.data]);
 
   const last = hover ?? tick ?? klines.data?.candles.at(-1) ?? null;
   const shownSession = vpSet.mode === "session"
@@ -520,8 +524,8 @@ export function CandleChart({ symbol, market, interval, onSelectBar }: Props) {
         {position && (
           <>
             <span style={{ color: colors.series1 }}><span className="swatch-line" style={{ borderTopStyle: "solid" }} /> 開倉價</span>
-            {position.stop_price && <span style={{ color: colors.down }}><span className="swatch-line" /> 停損</span>}
-            {position.take_profit_price && <span style={{ color: colors.up }}><span className="swatch-line" /> 停利</span>}
+            {held.some((p) => p.stop_price) && <span style={{ color: colors.down }}><span className="swatch-line" /> 停損</span>}
+            {held.some((p) => p.take_profit_price) && <span style={{ color: colors.up }}><span className="swatch-line" /> 停利</span>}
             {position.liquidation_price && <span style={{ color: colors.warn }}><span className="swatch-line" style={{ borderTopStyle: "dotted" }} /> 強平</span>}
           </>
         )}
