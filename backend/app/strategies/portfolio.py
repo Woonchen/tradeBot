@@ -14,13 +14,19 @@
 加碼：每次加碼是一筆獨立的「份」，部位大小 = 首筆的規則 × pyramid_frac、以加碼當下的共用帳戶計算；
 可用餘額不夠時（equity 以外的方式）跳過這次加碼。每份的損益照它自己的成交價、分攤到的手續費與資金費計算。
 
-簡化：持倉期間的資金費在平倉時一次入帳（權益曲線的標記不含尚未入帳的資金費）；不模擬強平；
-同一個時間點依序：更新剛收盤的價格 → 出場 → 進場 → 加碼 → 標記權益。
+強平（合約、逐倉）：每根 K 棒收盤時，用那根的最低價（多單）／最高價（空單）檢查：
+這筆部位的保證金 + 未實現損益 ≤ 維持保證金（部位價值 × MAINT_MARGIN）就當作被強平，賠掉整筆保證金，
+之後這筆交易原本的出場不再發生。全倉（cross）不適用這個模型，這裡一律照逐倉算（機器人預設逐倉）。
+
+簡化：持倉期間的資金費在平倉時一次入帳（權益曲線的標記不含尚未入帳的資金費）；
+同一個時間點依序：更新剛收盤的價格 → 強平 → 出場 → 進場 → 加碼 → 標記權益。
 """
 
 from dataclasses import dataclass, field
 
 from .base import Candle
+
+MAINT_MARGIN = 0.005  # 維持保證金率（Binance 主流幣最低一級約 0.4–0.5%）
 
 
 @dataclass
@@ -79,9 +85,12 @@ def run_portfolio(legs: list[Leg], *, start_equity: float = 10_000, max_open: in
                   max_drawdown_pct: float = 0) -> PortfolioResult:
     # 每根 K 棒的收盤時間 → 收盤價：只在收盤之後才用到這個價格（週期不同的策略混在一起也不會偷看）
     closes: dict[int, dict[int, float]] = {}
+    extremes: dict[int, dict[int, tuple[float, float]]] = {}  # 收盤時間 → (最低, 最高)，檢查強平用
     for i, lg in enumerate(legs):
         sec = lg.candles[1].time - lg.candles[0].time if len(lg.candles) > 1 else 0
         closes[i] = {c.time + sec: c.close for c in lg.candles}
+        if lg.market == "futures":
+            extremes[i] = {c.time + sec: (c.low, c.high) for c in lg.candles}
     entries: dict[int, list[tuple[int, dict]]] = {}
     adds: dict[int, list[tuple[int, dict, dict]]] = {}
     exits: dict[int, list[tuple[int, dict]]] = {}
@@ -99,7 +108,8 @@ def run_portfolio(legs: list[Leg], *, start_equity: float = 10_000, max_open: in
     last_close: dict[int, float] = {}
     peak, mdd, stopped_at = start_equity, 0.0, None
     skipped: dict[str, int] = {}
-    per_leg = [{"trades": 0, "net": 0.0, "wins": 0} for _ in legs]
+    liquidations = 0
+    per_leg = [{"trades": 0, "net": 0.0, "wins": 0, "liquidations": 0} for _ in legs]
     exposure_sum, max_concurrent, n_marks = 0.0, 0, 0
     res = PortfolioResult()
 
@@ -134,12 +144,25 @@ def run_portfolio(legs: list[Leg], *, start_equity: float = 10_000, max_open: in
         per_leg[o.leg]["wins"] += net > 0
         del open_[o.leg]
 
+    def liquidated(o: _Open, low: float, high: float) -> bool:
+        d = 1 if o.trade["side"] == "long" else -1
+        px = low if d == 1 else high
+        value = sum(n * px / p for n, p, _ in o.parts)
+        return o.margin + sum(n * (px / p - 1) * d for n, p, _ in o.parts) <= value * MAINT_MARGIN
+
     for t in times:
         # 0. 這一刻收盤的 K 棒：之後才用得到它的收盤價（出場、進場的部位大小、權益標記）
         for i in range(len(legs)):
             if t in closes[i]:
                 last_close[i] = closes[i][t]
         if stopped_at is None:
+            # 0.5 強平：剛收盤的 K 棒最低（多）／最高（空）價讓保證金跌到維持保證金以下
+            for i, o in list(open_.items()):
+                ext = extremes.get(i, {}).get(t)
+                if ext is not None and liquidated(o, *ext):
+                    close(o, -o.margin)
+                    per_leg[i]["liquidations"] += 1
+                    liquidations += 1
             # 1. 出場（照實際成交價，含手續費、資金費）
             for i, tr in exits.get(t, []):
                 o = open_.get(i)
@@ -203,6 +226,7 @@ def run_portfolio(legs: list[Leg], *, start_equity: float = 10_000, max_open: in
         "max_drawdown": mdd,
         "trades": sum(x["trades"] for x in per_leg),
         "skipped": skipped,
+        "liquidations": liquidations,
         "max_concurrent": max_concurrent,
         # 平均部位價值 ÷ 權益（例如 0.5 = 平均有一半資金在市場裡，2 倍槓桿持滿約 2）
         "avg_exposure": exposure_sum / n_marks if n_marks else 0,
@@ -211,6 +235,7 @@ def run_portfolio(legs: list[Leg], *, start_equity: float = 10_000, max_open: in
     }
     res.legs = [{
         "id": lg.id, "name": lg.name, "symbol": lg.symbol, "trades": per_leg[i]["trades"], "net": per_leg[i]["net"],
+        "liquidations": per_leg[i]["liquidations"],
         "win_rate": per_leg[i]["wins"] / per_leg[i]["trades"] if per_leg[i]["trades"] else None,
     } for i, lg in enumerate(legs)]
     return res

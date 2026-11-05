@@ -207,11 +207,11 @@ export interface StrategyCheck {
 export interface PortfolioResult {
   stats: {
     start_equity: number; final_equity: number; total_return: number; cagr: number | null; max_drawdown: number;
-    trades: number; skipped: Record<string, number>; max_concurrent: number; avg_exposure: number;
+    trades: number; skipped: Record<string, number>; liquidations: number; max_concurrent: number; avg_exposure: number;
     stopped_at: number | null; from: number | null; to: number | null;
   };
   equity: { time: number; value: number }[];
-  legs: { id: number; name: string; symbol: string; trades: number; net: number; win_rate: number | null;
+  legs: { id: number; name: string; symbol: string; trades: number; net: number; win_rate: number | null; liquidations: number;
     size_mode: SizeMode; size_value: number; leverage: number }[];
   rules: { max_open_positions: number; max_drawdown_pct: number };
 }

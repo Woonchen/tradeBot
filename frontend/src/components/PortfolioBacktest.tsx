@@ -90,7 +90,7 @@ export function PortfolioBacktest({ configs }: { configs: StrategyConfig[] }) {
         <button className="btn primary" disabled={run.isPending || ids.length === 0} onClick={() => run.mutate()}>
           {run.isPending ? "回測中…" : `回測 ${ids.length} 個策略`}
         </button>
-        <span className="muted" style={{ fontSize: 12 }}>不模擬強平；資金費在平倉時入帳</span>
+        <span className="muted" style={{ fontSize: 12 }}>合約照逐倉模擬強平（K 棒最高／最低價碰到強平價就賠掉整筆保證金）；資金費在平倉時入帳</span>
       </div>
       {run.isError && <p className="error-text">{(run.error as Error).message}</p>}
       {runs.length > 1 && <RunCompare runs={runs} />}
@@ -120,16 +120,18 @@ function PortfolioView({ r }: { r: PortfolioResult }) {
         {tile("年化報酬", s.cagr === null ? "—" : `${fmtSigned(s.cagr * 100)}%`, s.cagr === null ? "" : pnlClass(s.cagr))}
         {tile("最大回撤", fmtPct(s.max_drawdown), "", "整個帳戶，含未實現損益")}
         {tile("交易次數", String(s.trades), "", `最多同時 ${s.max_concurrent} 個持倉`)}
+        {tile("強平", `${s.liquidations} 次`, s.liquidations ? "down" : "", "每次賠掉整筆保證金")}
         {tile("平均曝險", `${fmtNum(s.avg_exposure, 2)} 倍`, "", "平均部位價值 ÷ 權益")}
       </div>
       <div className="card"><h2>組合權益曲線（USDT）</h2><EquityChart points={points} short /></div>
       <div className="table-wrap">
         <table>
-          <thead><tr><th>策略</th><th>交易對</th><th className="num">交易</th><th className="num">勝率</th><th className="num">淨損益（USDT）</th></tr></thead>
+          <thead><tr><th>策略</th><th>交易對</th><th className="num">交易</th><th className="num">勝率</th><th className="num">強平</th><th className="num">淨損益（USDT）</th></tr></thead>
           <tbody>{[...r.legs].sort((a, b) => b.net - a.net).map((x) => (
             <tr key={`${x.id}:${x.symbol}`}>
               <td>{x.name}</td><td className="muted">{x.symbol}</td><td className="num">{x.trades}</td>
               <td className="num">{fmtPct(x.win_rate)}</td>
+              <td className="num">{x.liquidations || "—"}</td>
               <td className={`num ${pnlClass(x.net)}`}>{fmtSigned(x.net)}</td>
             </tr>
           ))}</tbody>
@@ -147,7 +149,7 @@ function RunCompare({ runs }: { runs: Run[] }) {
       <h3 style={{ margin: "0 0 6px", fontSize: 14 }}>比較（這次開啟頁面後跑過的）</h3>
       <div className="table-wrap">
         <table>
-          <thead><tr><th>下單設定</th><th>期間</th><th className="num">策略</th><th className="num">總報酬</th><th className="num">年化</th><th className="num">最大回撤</th><th className="num">年化 ÷ 回撤</th><th className="num">平均曝險</th><th>熔斷</th></tr></thead>
+          <thead><tr><th>下單設定</th><th>期間</th><th className="num">策略</th><th className="num">總報酬</th><th className="num">年化</th><th className="num">最大回撤</th><th className="num">年化 ÷ 回撤</th><th className="num">平均曝險</th><th className="num">強平</th><th>熔斷</th></tr></thead>
           <tbody>{runs.map(({ label, r }, i) => {
             const s = r.stats;
             return (
@@ -160,6 +162,7 @@ function RunCompare({ runs }: { runs: Run[] }) {
                 <td className="num">{fmtPct(s.max_drawdown)}</td>
                 <td className="num">{s.cagr === null || s.max_drawdown === 0 ? "—" : fmtNum(s.cagr / s.max_drawdown, 2)}</td>
                 <td className="num">{fmtNum(s.avg_exposure, 2)} 倍</td>
+                <td className="num">{s.liquidations}</td>
                 <td>{s.stopped_at !== null ? <span className="error-text">觸發</span> : <span className="muted">—</span>}</td>
               </tr>
             );

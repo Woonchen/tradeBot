@@ -74,6 +74,18 @@ def test_drawdown_breaker_closes_everything_and_stops():
     assert out.stats["trades"] == 1
 
 
+def test_liquidation_loses_the_margin_and_skips_the_later_exit():
+    # 10 倍多單第 3 根開盤 100 進場：第 4 根最低 85 × 0.99 = 84.15，虧 1,585 > 保證金 1,000 → 強平
+    crash = [100, 100, 100, 100, 85, 120, 120]
+    tg = ["flat", "flat", "long", "long", "long", "long", "flat"]
+    out = run_portfolio([leg(1, crash, tg, "fixed", 1000, 10)], start_equity=10_000)
+    assert out.stats["liquidations"] == 1 and out.legs[0]["liquidations"] == 1
+    assert out.stats["trades"] == 1
+    assert out.stats["final_equity"] == pytest.approx(10_000 - 1000 - 10_000 * 0.0004, rel=1e-9)  # 保證金 + 進場手續費
+    safe = run_portfolio([leg(1, crash, tg, "fixed", 1000, 2)], start_equity=10_000)
+    assert safe.stats["liquidations"] == 0 and safe.stats["final_equity"] > 10_000
+
+
 async def test_portfolio_api_uses_enabled_live_strategies(env, monkeypatch):  # noqa: F811
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
