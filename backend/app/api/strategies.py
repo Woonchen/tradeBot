@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..db import get_session
 from ..engine.executor import Executor
 from ..engine.risk import ORDER_FIELDS, load_bot_settings, order_rules
+from ..engine.sizing import vol_weights
 from ..exchange.base import UnknownSymbol, normalize_ticker
 from ..engine.performance import OwnerStats, attribute, names_from_signals, owner_label
 from ..models import Position, Signal, StrategyConfig, Trade, utcnow
@@ -55,7 +56,7 @@ class StrategyBody(PyramidFields):
     enabled: bool = False
     enter_on_enable: bool = False  # 啟用後第一次判斷就照目前判斷進場
     # 這個策略自己的下單規則；None = 沿用「設定」頁（限制跟設定頁一樣）
-    size_mode: Literal["fixed", "percent", "equity"] | None = None
+    size_mode: Literal["fixed", "percent", "equity", "vol"] | None = None  # vol = 波動目標，size_value 是目標年化波動 %
     size_value: float | None = Field(None, gt=0)
     leverage: int | None = Field(None, ge=1, le=125)
     stop_loss_pct: float | None = Field(None, ge=0, lt=100)
@@ -83,7 +84,8 @@ class BacktestBody(PyramidFields):
     bars: int = Field(1000, ge=50, le=20000)
     enter_on_enable: bool = False  # 回測起點就照當下判斷進場（對應策略的同名設定）
     compare_earlier: bool = False  # 同時回測緊接在前、一樣長的期間（驗證策略不是只適合最近的行情）
-    size_mode: Literal["fixed", "percent", "equity"] | None = None
+    n_coins: int = Field(1, ge=1, le=50)  # 策略套用到幾個幣（波動目標的權重要除以幣數）
+    size_mode: Literal["fixed", "percent", "equity", "vol"] | None = None
     size_value: float | None = Field(None, gt=0)
     leverage: int | None = Field(None, ge=1, le=125)
     start_equity: float = Field(10_000, gt=0)
@@ -95,6 +97,11 @@ class BacktestBody(PyramidFields):
 async def _check_settings(body: StrategyBody | BacktestBody) -> None:
     if body.interval not in INTERVAL_SECONDS:
         raise HTTPException(422, f"週期必須是 {list(INTERVAL_SECONDS)} 之一")
+    if body.size_mode == "vol":
+        if body.size_value is None or not 1 <= body.size_value <= 1000:
+            raise HTTPException(422, "波動目標要填目標年化波動 1～1000（%）")
+        if getattr(body, "pyramid_atr", None) is not None:
+            raise HTTPException(422, "波動目標會自己調整部位大小，不能同時設定加碼")
     try:
         build_strategy(body.strategy, body.params)
     except ValueError as e:
@@ -248,7 +255,7 @@ CHANGE_LABELS = {
 }
 _WORDS = {
     "market": {"spot": "現貨", "futures": "合約"},
-    "size_mode": {"fixed": "固定金額", "percent": "可用資金 %", "equity": "總權益 %"},
+    "size_mode": {"fixed": "固定金額", "percent": "可用資金 %", "equity": "總權益 %", "vol": "波動目標"},
     "enabled": {True: "啟用", False: "停用"}, "enter_on_enable": {True: "開", False: "關"},
 }
 
@@ -295,6 +302,7 @@ def _sizing(body: "BacktestBody", bot) -> dict:
         "market": body.market,
         "size_mode": body.size_mode or bot.size_mode,
         "size_value": body.size_value or bot.size_value,
+        "n_coins": body.n_coins,
         "leverage": body.leverage or bot.leverage,
         "start_equity": body.start_equity,
         "stop_loss_pct": bot.stop_loss_pct if body.stop_loss_pct is None else body.stop_loss_pct,
@@ -418,8 +426,12 @@ async def portfolio_backtest(
                 follow_initial=cfg.enter_on_enable, **await _funding(request, cfg.market, ticker),
                 **_pyramid(cfg),
             )
+            weights = None
+            if rules.size_mode == "vol":  # 進場那根開盤用前一根收盤的權重
+                ws = vol_weights([c.close for c in candles], INTERVAL_SECONDS[cfg.interval], rules.size_value, len(cfg.symbols))
+                weights = {candles[i].time: ws[i - 1] for i in range(1, len(candles)) if ws[i - 1]}
             legs.append(Leg(cfg.id, cfg.name, ticker, cfg.market, rules.size_mode, rules.size_value,
-                            rules.leverage, candles[warm:], res.trades, cfg.pyramid_frac or 0.5))
+                            rules.leverage, candles[warm:], res.trades, cfg.pyramid_frac or 0.5, weights))
         out = run_portfolio(legs, start_equity=body.start_equity, max_open=bot.max_open_positions,
                             max_drawdown_pct=bot.max_drawdown_pct if body.breaker else 0)
     return {"stats": out.stats, "equity": out.equity,

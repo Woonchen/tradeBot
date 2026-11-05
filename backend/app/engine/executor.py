@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 SIDE_ZH = {"buy": "買入", "sell": "賣出"}
 SOURCE_ZH = {"tradingview": "TradingView", "manual": "手動", "protection": "停損停利", "strategy": "策略"}
 INTENT_ZH = {"open_long": "開多", "close_long": "平多", "open_short": "開空", "close_short": "平空",
-             "add_long": "加碼多", "add_short": "加碼空"}
+             "add_long": "加碼多", "add_short": "加碼空", "reduce_long": "減碼多", "reduce_short": "減碼空"}
 
 
 async def open_positions(s: AsyncSession, symbol: str, market: str) -> list[Position]:
@@ -180,6 +180,11 @@ class Executor:
         pos, owner = await signal_position(s, sig, symbol, sig.market)
         others = [p for p in await open_positions(s, symbol, sig.market) if p is not pos]
         current = pos.side if pos else "flat"
+        if sig.action == "resize":  # 波動目標：把這個策略自己的部位調整到目標大小
+            if pos is None or pos.side != sig.target:
+                raise Reject(f"沒有{sig.target}部位可以調整（目前 {current}）")
+            await self._resize_position(s, sig, adapter, cfg, symbol, pos, blocked)
+            return
         if sig.action == "add":  # 加碼：對同方向的既有部位加一份（只加這個策略自己的部位）
             if pos is None or pos.side != sig.target:
                 raise Reject(f"沒有{sig.target}部位可以加碼（目前 {current}）")
@@ -300,13 +305,19 @@ class Executor:
                 f"停利 {p.take_profit_price and round(p.take_profit_price, 6)}",
             )
 
-    async def _size(self, adapter: ExchangeAdapter, cfg, lev: int, symbol: str, frac: float = 1.0) -> tuple[float, float]:
-        """依下單規則算 (價格, 數量)；frac = 這次是首筆的幾份（加碼用）。"""
+    async def _size(self, adapter: ExchangeAdapter, cfg, lev: int, symbol: str, frac: float = 1.0,
+                    weight: float | None = None) -> tuple[float, float]:
+        """依下單規則算 (價格, 數量)；frac = 這次是首筆的幾份（加碼用）；weight = 波動目標的部位價值 ÷ 權益。"""
         price = await adapter.fetch_price(symbol)
         wallet = await adapter.fetch_wallet()
-        value = cfg.size_value * frac
-        margin, raw_qty = compute_order_size(cfg.size_mode, value, lev, wallet.free_usdt, price, wallet.equity_usdt)
-        if cfg.size_mode == "equity" and margin > wallet.free_usdt * 0.99:
+        if cfg.size_mode == "vol":
+            if not weight:
+                raise Reject("波動目標：沒有部位權重（K 線不足以計算波動）")
+            margin, raw_qty = wallet.equity_usdt * weight / lev, wallet.equity_usdt * weight / price
+        else:
+            value = cfg.size_value * frac
+            margin, raw_qty = compute_order_size(cfg.size_mode, value, lev, wallet.free_usdt, price, wallet.equity_usdt)
+        if cfg.size_mode in ("equity", "vol") and margin > wallet.free_usdt * 0.99:
             # 權益 % 加總接近 100% 時，最後一個可能差一點點（手續費、未實現獲利不算可用）：用剩下的進場，不要整筆錯過
             margin = wallet.free_usdt * 0.99
             raw_qty = margin * lev / price
@@ -334,6 +345,51 @@ class Executor:
                 pos.side, pos.entry_price, cfg.stop_loss_pct, cfg.take_profit_pct)
             await self._protect(s, sig, adapter, symbol)
 
+    async def _resize_position(self, s: AsyncSession, sig: Signal, adapter: ExchangeAdapter, bot, symbol: str,
+                               pos: Position, blocked: str | None):
+        """波動目標：目標數量 = 權益 × 權重 ÷ 價格；比目前多就加碼（受 Bot 開關限制），少就 reduce-only 減碼。"""
+        strategy = await self._strategy_of(s, sig)
+        cfg = order_rules(bot, strategy)
+        weight = (sig.raw_payload or {}).get("weight")
+        if cfg.size_mode != "vol" or not weight:
+            raise Reject("這個策略不是用波動目標，不需要調整部位")
+        price = await adapter.fetch_price(symbol)
+        wallet = await adapter.fetch_wallet()
+        want = adapter.amount_to_precision(symbol, wallet.equity_usdt * weight / price)
+        delta = want - pos.qty
+        if abs(delta) * price < adapter.min_notional(symbol):
+            raise Reject(f"調整幅度 {abs(delta) * price:.2f} USDT 低於交易所最小值，不調整")
+        long = pos.side == "long"
+        if delta > 0:
+            if blocked:
+                raise Reject(blocked)
+            await check_open_risk(s, bot, closing_one=False, adding=True)
+            lev = pos.leverage if adapter.market == "futures" else 1
+            free = wallet.free_usdt * 0.99
+            if delta * price / lev > free:
+                delta = adapter.amount_to_precision(symbol, free * lev / price)
+                if delta * price < adapter.min_notional(symbol):
+                    raise Reject(f"可用餘額不足以加碼：可用 {wallet.free_usdt:.2f} USDT")
+            await adapter.cancel_protection(symbol)
+            try:
+                await self._place(s, sig, adapter, symbol, "buy" if long else "sell", delta,
+                                  intent=f"add_{pos.side}", leverage=lev)
+            finally:
+                await s.refresh(pos)
+                if pos.closed_at is None and (pos.stop_price or pos.take_profit_price):  # 平均成本變了
+                    pos.stop_price, pos.take_profit_price = protection_prices(
+                        pos.side, pos.entry_price, cfg.stop_loss_pct, cfg.take_profit_pct)
+                await self._protect(s, sig, adapter, symbol)
+        else:
+            cut = adapter.amount_to_precision(symbol, min(-delta, pos.qty))
+            await adapter.cancel_protection(symbol)
+            try:
+                await self._place(s, sig, adapter, symbol, "sell" if long else "buy", cut,
+                                  intent=f"reduce_{pos.side}", reduce_only=adapter.market == "futures",
+                                  leverage=pos.leverage)
+            finally:
+                await self._protect(s, sig, adapter, symbol)
+
     async def _open_position(self, s: AsyncSession, sig: Signal, adapter: ExchangeAdapter, bot, symbol: str):
         # 策略送來的訊號用策略自己的下單規則（沒填的沿用設定頁）
         strategy = await self._strategy_of(s, sig)
@@ -342,7 +398,7 @@ class Executor:
         others = await open_positions(s, symbol, adapter.market)
         if others and adapter.market == "futures":
             lev = others[0].leverage  # 交易所上同一個幣只有一個槓桿：跟已經在持倉的部位一樣
-        price, qty = await self._size(adapter, cfg, lev, symbol)
+        price, qty = await self._size(adapter, cfg, lev, symbol, weight=(sig.raw_payload or {}).get("weight"))
         if adapter.market == "futures":
             await adapter.prepare_futures(symbol, lev, cfg.margin_mode)
 
@@ -466,7 +522,7 @@ class Executor:
         trade.position_id = owner.id if owner else None
         await s.commit()
 
-        pnl = f"，已實現損益 {realized:+.4f} USDT" if order.intent.startswith("close") else ""
+        pnl = f"，已實現損益 {realized:+.4f} USDT" if order.intent.startswith(("close", "reduce")) else ""
         await self.bus.emit(
             "trade", trade.to_dict(), category="trade", signal_id=order.signal_id, order_id=order.id, notify=True,
             message=f"成交：{INTENT_ZH[order.intent]} {SIDE_ZH[order.side]} {qty} {order.symbol} @ {price}{pnl}",

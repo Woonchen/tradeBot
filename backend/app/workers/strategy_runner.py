@@ -12,6 +12,7 @@ from sqlalchemy import select
 from ..engine.executor import Executor, get_open_position, open_positions
 from ..engine.performance import owner_of
 from ..engine.risk import load_bot_settings
+from ..engine.sizing import VOL_BAND, VOL_LOOKBACK, vol_weight
 from ..exchange.base import UnknownSymbol, normalize_ticker
 from ..models import Signal, StrategyConfig, Trade, utcnow
 from ..strategies import INTERVAL_SECONDS, build_strategy, for_market
@@ -89,7 +90,9 @@ class StrategyRunner:
                 strat = build_strategy(cfg.strategy, cfg.params)
                 adapter = self.ex.market_data[cfg.market]  # 判斷用真實市場行情；下單仍走帳戶（executor）
                 symbol = await adapter.resolve_symbol(ticker)
-                candles = await fetch_candles(adapter, symbol, cfg.interval, strat.warmup)
+                # 波動目標要多抓一點，才算得出最近 VOL_LOOKBACK 根的波動
+                need = max(strat.warmup, VOL_LOOKBACK + 2) if cfg.size_mode == "vol" else strat.warmup
+                candles = await fetch_candles(adapter, symbol, cfg.interval, need)
                 if self.sentiment:
                     await self.sentiment.attach(strat, ticker)
                 if len(candles) < 2:
@@ -144,6 +147,7 @@ class StrategyRunner:
             await self.bus.emit("strategy", cfg.to_dict())
             if target == prev:
                 await self._maybe_add(cfg, ticker, symbol, candles, target)
+                await self._maybe_resize(cfg, ticker, symbol, candles, target)
                 return
         if target != prev:
             if target == "flat":
@@ -160,7 +164,8 @@ class StrategyRunner:
                 source="strategy", strategy=cfg.name, ticker=ticker, market=cfg.market,
                 action=target, target=target, price=bar.close,
                 raw={"strategy_id": cfg.id, "strategy": cfg.strategy, "symbol": ticker, "interval": cfg.interval,
-                     "bar_time": bar.time, "from": prev, "to": target, "params": cfg.params},
+                     "bar_time": bar.time, "from": prev, "to": target, "params": cfg.params,
+                     **({"weight": w} if (w := vol_weight_of(cfg, candles)) else {})},
                 dedupe_key=f"strategy:{cfg.id}:{ticker}:{bar.time}:{target}",
             )
 
@@ -202,6 +207,37 @@ class StrategyRunner:
             raw={"strategy_id": cfg.id, "strategy": cfg.strategy, "symbol": ticker, "interval": cfg.interval,
                  "bar_time": bar.time, "from": target, "to": target, "add": adds + 1},
             dedupe_key=f"strategy:{cfg.id}:{ticker}:{bar.time}:add",
+        )
+
+    async def _maybe_resize(self, cfg: StrategyConfig, ticker: str, symbol: str, candles, target: str):
+        """波動目標：判斷沒變、持倉中，目標數量（權益 × 權重 ÷ 價格）跟目前差超過 VOL_BAND 就調整。"""
+        if cfg.size_mode != "vol" or target == "flat":
+            return
+        w = vol_weight_of(cfg, candles)
+        if not w:
+            return
+        async with self.ex.sf() as s:
+            pos = await get_open_position(s, symbol, cfg.market, cfg.id)
+            if pos is None or pos.side != target or pos.qty <= 0:
+                return
+            qty = pos.qty
+        adapter = self.ex.adapters.get(cfg.market)
+        bar = candles[-1]
+        equity = (await adapter.fetch_wallet()).equity_usdt
+        want = equity * w / bar.close
+        if abs(want / qty - 1) <= VOL_BAND:
+            return
+        await self.bus.emit(
+            "strategy", cfg.to_dict(), category="signal",
+            message=f"策略「{cfg.name}」{ticker} 波動目標：部位 {qty:g} → {want:.6g}（權重 {w:.2f}），"
+            f"{'加碼' if want > qty else '減碼'}",
+        )
+        await self.ex.submit(
+            source="strategy", strategy=cfg.name, ticker=ticker, market=cfg.market, action="resize", target=target,
+            price=bar.close,
+            raw={"strategy_id": cfg.id, "strategy": cfg.strategy, "symbol": ticker, "interval": cfg.interval,
+                 "bar_time": bar.time, "from": target, "to": target, "weight": w},
+            dedupe_key=f"strategy:{cfg.id}:{ticker}:{bar.time}:resize",
         )
 
     # ------------------------------------------------------------ 判斷和持倉不一致時補救
@@ -276,6 +312,13 @@ class StrategyRunner:
             source="strategy", strategy=cfg.name, ticker=ticker, market=cfg.market, action=target, target=target,
             raw=raw | {"retry": n}, dedupe_key=f"strategy:{cfg.id}:{'/'.join(map(str, key[1:]))}:retry{n}",
         )
+
+
+def vol_weight_of(cfg: StrategyConfig, candles) -> float | None:
+    """波動目標的策略：最後一根收盤時這個幣的權重；其他下單方式回傳 None。"""
+    if cfg.size_mode != "vol" or not cfg.size_value:
+        return None
+    return vol_weight([c.close for c in candles], INTERVAL_SECONDS[cfg.interval], cfg.size_value, len(cfg.symbols))
 
 
 async def last_signal(s, strategy_id: int, ticker: str) -> Signal | None:

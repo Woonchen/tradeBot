@@ -38,6 +38,7 @@ export const pnlClass = (v: number | null | undefined) => (v ? (v > 0 ? "up" : "
 
 export const INTENT_ZH: Record<string, string> = {
   open_long: "開多", close_long: "平多", open_short: "開空", close_short: "平空",
+  add_long: "加碼多", add_short: "加碼空", reduce_long: "減碼多", reduce_short: "減碼空",
 };
 export const SIDE_ZH: Record<string, string> = { buy: "買入", sell: "賣出" };
 export const TARGET_ZH: Record<string, string> = { long: "多單", short: "空單", flat: "空手" };
@@ -63,7 +64,10 @@ export const livePnl = (
 
 /** 下單金額的計算方式（設定頁、策略編輯、回測共用） */
 export const SIZE_MODES = [["fixed", "每筆固定 USDT"], ["percent", "可用資金 %"], ["equity", "總權益 %"]] as const;
+/** 策略自訂的下單方式：多一個波動目標（持倉中會依波動加減碼） */
+export const STRATEGY_SIZE_MODES = [...SIZE_MODES, ["vol", "波動目標（自動加減碼）"]] as const;
 export const sizeLabel = (mode: string) =>
-  mode === "fixed" ? "每筆保證金（USDT）" : mode === "equity" ? "每筆使用總權益（%）" : "每筆使用可用資金（%）";
+  mode === "fixed" ? "每筆保證金（USDT）" : mode === "equity" ? "每筆使用總權益（%）" : mode === "vol" ? "目標年化波動（%）" : "每筆使用可用資金（%）";
 export const sizeText = (mode: string, value: number) =>
-  mode === "fixed" ? `每筆 ${fmtNum(value)} USDT 保證金` : mode === "equity" ? `每筆用總權益的 ${value}%` : `每筆用可用資金 ${value}%`;
+  mode === "fixed" ? `每筆 ${fmtNum(value)} USDT 保證金` : mode === "equity" ? `每筆用總權益的 ${value}%`
+    : mode === "vol" ? `波動目標 ${value}%（每根 K 棒依波動加減碼）` : `每筆用可用資金 ${value}%`;

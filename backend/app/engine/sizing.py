@@ -64,3 +64,52 @@ def protection_hit(side: str, mark: float, stop: float | None, tp: float | None)
         if tp and mark <= tp:
             return "take_profit"
     return None
+
+
+# 波動目標（size_mode = "vol"）：size_value 是目標年化波動 %。每個幣的部位價值 = 權益 × 權重，
+# 權重 = 目標波動 ÷ 這個幣最近 VOL_LOOKBACK 根的年化實際波動 ÷ 策略的幣數，每個幣最多 VOL_MAX_WEIGHT（= 權益的 100%）。
+# 持倉中每根 K 棒收盤重算：目標數量跟目前數量差超過 VOL_BAND 就加碼／減碼（差一點點不動，省手續費）。
+VOL_LOOKBACK = 180
+VOL_BAND = 0.25
+VOL_MAX_WEIGHT = 1.0
+
+
+def vol_weight(closes: list[float], interval_sec: int, target_pct: float, n_coins: int) -> float | None:
+    """最後一根收盤時的權重（部位價值 ÷ 權益）；資料不足或沒有波動時回傳 None。"""
+    import math
+
+    if len(closes) < VOL_LOOKBACK + 1 or interval_sec <= 0:
+        return None
+    window = closes[-VOL_LOOKBACK - 1:]
+    rets = [math.log(b / a) for a, b in zip(window, window[1:]) if a > 0 and b > 0]
+    if len(rets) < 2:
+        return None
+    mean = sum(rets) / len(rets)
+    sd = math.sqrt(sum((r - mean) ** 2 for r in rets) / len(rets))
+    vol = sd * math.sqrt(365 * 86400 / interval_sec)
+    if vol <= 0:
+        return None
+    return min(target_pct / 100 / vol / max(n_coins, 1), VOL_MAX_WEIGHT)
+
+
+def vol_weights(closes: list[float], interval_sec: int, target_pct: float, n_coins: int) -> list[float | None]:
+    """每根收盤時的權重（回測用；跟 vol_weight 同一個算法，用滾動加總算得比較快）。"""
+    import math
+
+    n = VOL_LOOKBACK
+    out: list[float | None] = [None] * len(closes)
+    if interval_sec <= 0 or len(closes) < n + 1:
+        return out
+    rets = [math.log(b / a) for a, b in zip(closes, closes[1:])]
+    s1 = sum(rets[:n])
+    s2 = sum(r * r for r in rets[:n])
+    ann = math.sqrt(365 * 86400 / interval_sec)
+    for i in range(n, len(closes)):  # 第 i 根收盤：用 rets[i−n .. i−1]
+        if i > n:
+            old, new = rets[i - n - 1], rets[i - 1]
+            s1 += new - old
+            s2 += new * new - old * old
+        mean = s1 / n
+        vol = math.sqrt(max(s2 / n - mean * mean, 0)) * ann
+        out[i] = min(target_pct / 100 / vol / max(n_coins, 1), VOL_MAX_WEIGHT) if vol > 0 else None
+    return out

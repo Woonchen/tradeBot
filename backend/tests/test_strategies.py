@@ -366,7 +366,7 @@ async def test_backtest_api_warmup_and_earlier_period(env, monkeypatch):  # noqa
     d = r.json()
     assert fetched["bars"] == 2 * 200 + 30  # 兩段 + 暖機
     assert d["warmup"] == 30 and len(d["candles"]) == 200 and d["stats"]["bars"] == 200
-    assert d["sizing"] == {"market": "futures", "size_mode": "fixed", "size_value": 500, "leverage": 3, "start_equity": 10000,
+    assert d["sizing"] == {"market": "futures", "size_mode": "fixed", "size_value": 500, "leverage": 3, "n_coins": 1, "start_equity": 10000,
                            "stop_loss_pct": 0, "take_profit_pct": 0}  # 沒填：用設定頁的（測試資料是 0）
     assert d["earlier"]["bars"] == 200 and d["earlier"]["to"] < d["stats"]["from"]  # 更早那段在前面、不重疊
 

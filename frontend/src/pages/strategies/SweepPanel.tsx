@@ -44,6 +44,7 @@ export function SweepPanel({ info, d, symbol, bars, sizing }: { info: StrategyIn
       body: JSON.stringify({
         strategy: d.strategy, symbol, market: d.market, interval: d.interval,
         params: cleanParams(info, d.params, d.market), bars, compare_earlier: true, enter_on_enable: d.enter_on_enable,
+        n_coins: Math.max(d.symbols.length, 1),
         ...(sizing ?? orderBody(d)), ...pyramidBody(d), x: { param: x!.param, values: xs }, ...(y ? { y: { param: y.param, values: ys } } : {}),
       }),
     }),

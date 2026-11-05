@@ -42,6 +42,9 @@ class Leg:
     candles: list[Candle]
     trades: list[dict]  # run_backtest 的交易（部位價值 1 USDT）
     pyramid_frac: float = 0.5
+    # 波動目標（size_mode="vol"）：進場 K 棒的開盤時間 → 權重（部位價值 ÷ 權益）。
+    # 組合回測只在進場時依權重決定大小，不模擬持倉中的加減碼
+    weights: dict[int, float] | None = None
 
 
 @dataclass
@@ -121,10 +124,16 @@ def run_portfolio(legs: list[Leg], *, start_equity: float = 10_000, max_open: in
     def equity() -> float:
         return cash + sum(unrealized(o) for o in open_.values())
 
-    def size(lg: Leg, frac: float) -> float | None:
-        """照下單規則、以當下的共用帳戶算保證金；不夠時 equity 用剩下的 99%，其他方式回傳 None（跳過）。"""
+    def size(lg: Leg, frac: float, t: int | None = None) -> float | None:
+        """照下單規則、以當下的共用帳戶算保證金；不夠時 equity／vol 用剩下的 99%，其他方式回傳 None（跳過）。"""
         eq = equity()
         free = eq - sum(o.margin for o in open_.values())
+        if lg.size_mode == "vol":
+            w = (lg.weights or {}).get(t)
+            if not w:
+                return None
+            margin = min(eq * w / (lg.leverage if lg.market == "futures" else 1), free * 0.99)
+            return margin if margin > 0 else None
         if lg.size_mode == "fixed":
             margin = lg.size_value * frac
         elif lg.size_mode == "equity":
@@ -176,7 +185,7 @@ def run_portfolio(legs: list[Leg], *, start_equity: float = 10_000, max_open: in
                 if max_open is not None and len(open_) >= max_open:
                     skipped["持倉數已達上限"] = skipped.get("持倉數已達上限", 0) + 1
                     continue
-                margin = size(lg, 1.0)
+                margin = size(lg, 1.0, _fills(tr)[0]["time"])
                 if margin is None:
                     skipped["可用餘額不足"] = skipped.get("可用餘額不足", 0) + 1
                     continue

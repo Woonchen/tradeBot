@@ -12,7 +12,8 @@ function sizingLabel(r: PortfolioResult): string {
   const kinds = new Set(r.legs.map((l) => `${l.size_mode}|${l.size_value}|${l.leverage}`));
   if (kinds.size !== 1) return "照各策略的下單設定";
   const l = r.legs[0];
-  const what = l.size_mode === "fixed" ? `每筆 ${fmtNum(l.size_value, 0)} USDT` : `${l.size_mode === "equity" ? "總權益" : "可用資金"} ${l.size_value}%`;
+  const what = l.size_mode === "fixed" ? `每筆 ${fmtNum(l.size_value, 0)} USDT`
+    : l.size_mode === "vol" ? `波動目標 ${l.size_value}%` : `${l.size_mode === "equity" ? "總權益" : "可用資金"} ${l.size_value}%`;
   return `${what} × ${l.leverage} 倍`;
 }
 
@@ -90,7 +91,7 @@ export function PortfolioBacktest({ configs }: { configs: StrategyConfig[] }) {
         <button className="btn primary" disabled={run.isPending || ids.length === 0} onClick={() => run.mutate()}>
           {run.isPending ? "回測中…" : `回測 ${ids.length} 個策略`}
         </button>
-        <span className="muted" style={{ fontSize: 12 }}>合約照逐倉模擬強平（K 棒最高／最低價碰到強平價就賠掉整筆保證金）；資金費在平倉時入帳</span>
+        <span className="muted" style={{ fontSize: 12 }}>合約照逐倉模擬強平（K 棒最高／最低價碰到強平價就賠掉整筆保證金）；資金費在平倉時入帳；波動目標的策略只在進場時依波動決定大小（不含持倉中的加減碼，單一策略回測才有）</span>
       </div>
       {run.isError && <p className="error-text">{(run.error as Error).message}</p>}
       {runs.length > 1 && <RunCompare runs={runs} />}

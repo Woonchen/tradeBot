@@ -53,7 +53,7 @@ export interface BotSettings {
 /** 各市場離權益最高點多遠（回撤熔斷用） */
 export interface DrawdownStatus { market: Market; peak: number; peak_at: string; equity: number | null; drawdown_pct: number | null }
 /** fixed：固定 USDT；percent：可用餘額 %；equity：帳戶總權益 % */
-export type SizeMode = "fixed" | "percent" | "equity";
+export type SizeMode = "fixed" | "percent" | "equity" | "vol";
 export interface SignalTrace { signal: Signal; orders: Order[]; trades: Trade[]; logs: ActivityLog[] }
 
 const TOKEN_KEY = "tradebot.token";

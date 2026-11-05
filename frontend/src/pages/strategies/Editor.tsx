@@ -3,7 +3,7 @@ import { useState } from "react";
 import { api, type BacktestResult, type BotSettings, type Market, type StrategyInfo } from "../../api/client";
 import { RuleBuilder } from "../../components/RuleBuilder";
 import { SymbolsField } from "../../components/SymbolSelect";
-import { fmtNum, SIZE_MODES, sizeLabel, sizeText } from "../../format";
+import { fmtNum, STRATEGY_SIZE_MODES, sizeLabel, sizeText } from "../../format";
 import { INTERVALS, BARS, approxDays, type Sizing, protectionText, NO_ORDER, orderBody, hasOrder, NO_PYRAMID, pyramidBody, pyramidText, type Draft, autoName, defaults, cleanParams, ParamField, coin } from "./shared";
 import { BacktestView } from "./BacktestView";
 import { SweepPanel } from "./SweepPanel";
@@ -26,6 +26,7 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
       body: JSON.stringify({
         strategy: d.strategy, symbol: btSymbol, market: d.market, interval: d.interval,
         params: cleanParams(info, d.params, d.market), bars, compare_earlier: req.compare, enter_on_enable: d.enter_on_enable,
+        n_coins: Math.max(d.symbols.length, 1),
         ...(sizing ?? orderBody(d)), // 沒有另外自訂時，回測用這個策略的下單規則
         ...pyramidBody(d),
       }),
@@ -117,12 +118,17 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
           {custom && eff && (
             <>
               <label className="field">計算方式
-                <select value={eff.size_mode} onChange={(e) => set("size_mode", e.target.value as Draft["size_mode"])}>
-                  {SIZE_MODES.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+                <select value={eff.size_mode} onChange={(e) => {
+                  const m = e.target.value as Draft["size_mode"];
+                  // 波動目標會自己加減碼，不能同時加碼；預設目標波動 200%
+                  setD(m === "vol" ? { ...d, ...eff, ...NO_PYRAMID, size_mode: m, size_value: 200 } : { ...d, ...eff, size_mode: m });
+                }}>
+                  {STRATEGY_SIZE_MODES.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
                 </select>
               </label>
               <label className="field">{sizeLabel(eff.size_mode)}
                 <input type="number" min={0} step="any" value={eff.size_value} onChange={(e) => set("size_value", Number(e.target.value))} />
+                {eff.size_mode === "vol" && <small>每個幣的部位 = 權益 × 目標波動 ÷ 最近 180 根的實際波動 ÷ 幣數（最多權益的 100%）；持倉中差超過 25% 就加減碼</small>}
               </label>
               {d.market === "futures" && (
                 <label className="field">槓桿（倍）
@@ -140,7 +146,7 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
             </>
           )}
         </div>
-        <div className="form-grid">
+        {eff?.size_mode !== "vol" && <div className="form-grid">
           <label className="field">加碼
             <select value={d.pyramid_atr === null ? "off" : "on"} onChange={(e) => setD(e.target.value === "off"
               ? { ...d, ...NO_PYRAMID } : { ...d, pyramid_atr: 4, pyramid_max: 3, pyramid_frac: 0.5 })}>
@@ -165,7 +171,7 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
               </label>
             </>
           )}
-        </div>
+        </div>}
       </div>
       <label className="check" style={{ marginTop: 14 }}>
         <input type="checkbox" checked={d.enter_on_enable} onChange={(e) => set("enter_on_enable", e.target.checked)} />
@@ -207,7 +213,7 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
             <>
               <label className="field">計算方式
                 <select value={sizing.size_mode} onChange={(e) => setSz("size_mode", e.target.value as Sizing["size_mode"])}>
-                  {SIZE_MODES.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+                  {STRATEGY_SIZE_MODES.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
                 </select>
               </label>
               <label className="field">{sizeLabel(sizing.size_mode)}
