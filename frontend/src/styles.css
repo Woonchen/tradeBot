@@ -414,3 +414,12 @@ tr.detail-row > td { padding-top: 0; font-size: 12px; white-space: normal; }
 .sc-pnl.down { color: #ff6b8e; }
 .flash-up { background-color: rgba(43, 255, 136, 0.28); color: #2bff88; transition: none !important; }
 .flash-down { background-color: rgba(255, 61, 110, 0.28); color: #ff6b8e; transition: none !important; }
+
+/* 操作軌跡查詢 */
+.activity-search .search-box { display: inline-flex; align-items: center; gap: 6px; flex: 1 1 320px; min-width: 0;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 0 8px; }
+.activity-search .search-box input { border: 0; padding: 6px 0; flex: 1; min-width: 0; background: transparent; outline: none; }
+.activity-search .date-range { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tl-msg mark { background: color-mix(in srgb, var(--warn) 40%, transparent); color: inherit; border-radius: 2px; padding: 0 1px; }
+.activity-search .seg { max-width: 100%; overflow-x: auto; }
+.activity-search .seg button { white-space: nowrap; flex: none; }

@@ -43,10 +43,22 @@ function Trace({ id }: { id: number }) {
   );
 }
 
-/** 操作軌跡：有 signal_id 的事件可點開，看該訊號 → 訂單 → 成交的完整鏈路。 */
-export function ActivityTimeline({ logs }: { logs: ActivityLog[] }) {
+/** 把文字裡的關鍵字（不分大小寫）包成 <mark>。 */
+function Highlight({ text, terms }: { text: string; terms: string[] }) {
+  const words = terms.filter(Boolean);
+  if (words.length === 0) return <>{text}</>;
+  const esc = words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const parts = text.split(new RegExp(`(${esc.join("|")})`, "gi"));
+  const lower = words.map((w) => w.toLowerCase());
+  return <>{parts.map((p, i) => (lower.includes(p.toLowerCase()) ? <mark key={i}>{p}</mark> : p))}</>;
+}
+
+/** 操作軌跡：有 signal_id 的事件可點開，看該訊號 → 訂單 → 成交的完整鏈路。highlight = 要標亮的關鍵字。 */
+export function ActivityTimeline({ logs, highlight = [], empty = "還沒有任何事件" }: {
+  logs: ActivityLog[]; highlight?: string[]; empty?: string;
+}) {
   const [open, setOpen] = useState<number | null>(null);
-  if (logs.length === 0) return <div className="empty">還沒有任何事件</div>;
+  if (logs.length === 0) return <div className="empty">{empty}</div>;
   return (
     <div className="timeline">
       {logs.map((l) => {
@@ -65,7 +77,7 @@ export function ActivityTimeline({ logs }: { logs: ActivityLog[] }) {
                   <span className="when">{fmtTime(l.ts)}</span>
                   <span className="badge">{CATEGORY_ZH[l.category] ?? l.category}</span>
                 </span>
-                <span className="tl-msg">{l.message}</span>
+                <span className="tl-msg"><Highlight text={l.message} terms={highlight} /></span>
               </div>
             </div>
             {isOpen && <Trace id={l.signal_id!} />}
