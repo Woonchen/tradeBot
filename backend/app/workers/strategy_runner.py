@@ -17,6 +17,7 @@ from ..exchange.base import UnknownSymbol, normalize_ticker
 from ..models import Signal, StrategyConfig, Trade, utcnow
 from ..strategies import INTERVAL_SECONDS, build_strategy, for_market
 from ..strategies.history import fetch_candles
+from ..strategies.market_filter import attach_btc
 from ..strategies.indicators import atr
 
 log = logging.getLogger(__name__)
@@ -95,6 +96,8 @@ class StrategyRunner:
                 candles = await fetch_candles(adapter, symbol, cfg.interval, need)
                 if self.sentiment:
                     await self.sentiment.attach(strat, ticker)
+                if candles:
+                    await attach_btc([strat], adapter, candles[0].time)
                 if len(candles) < 2:
                     raise RuntimeError("K 線資料不足")
                 bar = candles[-1]

@@ -1,5 +1,6 @@
 from .base import Candle, Param, Strategy, Target, plot, register
 from .indicators import atr, sma
+from .market_filter import EXT_KEY, btc_trend_at
 
 
 @register
@@ -24,7 +25,14 @@ class VolumeBreakout(Strategy):
               help="進場後第幾根收盤時出場（4h 的 30 根 = 5 天）；0 = 不用時間出場"),
         Param("trail_atr", "追蹤停損（幾倍 ATR）", "float", 0.0, min=0, max=50, step=0.5,
               help="收盤價比持倉期間最高收盤低這麼多倍 ATR 就出場；0 = 不用。可以跟時間出場一起用，先到先出"),
+        Param("btc_trend_len", "大盤過濾：BTC 4h SMA 長度", "int", 0, min=0, max=1000,
+              help="BTC 的 4h 收盤高於這條 SMA（多頭局勢）才進場，只影響進場；0 = 不過濾。"
+                   "研究：4h 積極版只在 BTC > SMA200 時開，2024-07 之後回撤從 56% 降到 30%"),
     ]
+
+    def btc_trend_len(self) -> int:
+        """大盤過濾用的 BTC 4h SMA 長度（0 = 不用）；> 0 時執行前要先 attach_btc()。"""
+        return self.p.get("btc_trend_len", 0)
 
     def validate(self):
         if not self.p["hold_bars"] and not self.p["trail_atr"]:
@@ -48,6 +56,9 @@ class VolumeBreakout(Strategy):
             "prev_atr": [None] + a[:-1],
             "prev_vma": [None] + vma[:-1],  # 前 N 根（不含這根）的平均量
             "trend": sma(closes, p["trend_len"]) if p["trend_len"] else [None] * n,
+            # 沒載入 BTC 資料時全部是 None → 不進場（寧可錯過，不在不知道局勢時進場）
+            "btc": btc_trend_at(getattr(self, "ext", {}).get(EXT_KEY, []), candles, self.btc_trend_len())
+            if self.btc_trend_len() else [None] * n,
         }
 
     # 1：大陽線（收盤 − 開盤）；-1：大陰線（開盤 − 收盤），見 VolumeDip
@@ -67,6 +78,9 @@ class VolumeBreakout(Strategy):
         ]
         if p["trend_len"]:
             rows.append(("收盤", c.close, f"SMA{p['trend_len']}", tr, tr is not None and c.close > tr))
+        if self.btc_trend_len():
+            b = x["btc"][i]
+            rows.append(("BTC 4h 收盤", b and b[0], f"BTC SMA{self.btc_trend_len()}", b and b[1], b is not None and b[0] > b[1]))
         return rows
 
     def _run(self, candles: list[Candle]):

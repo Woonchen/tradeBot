@@ -74,3 +74,45 @@ def test_vol_dip_buys_big_red_candles_and_exits_on_time():
     assert "long" not in build_strategy("vol_breakout", {**P, "trend_len": 0}).targets(c)
     ex = build_strategy("vol_dip", D).explain(c[:251])
     assert ex["groups"]["long_entry"]["conditions"][0]["left"] == "K 棒實體（開盤 − 收盤）"
+
+
+def btc_points(n, start_px, step):
+    """n 根 BTC 4h：(收盤時間, 收盤)，每根變動 step。"""
+    return [((i + 1) * 14400, start_px + i * step) for i in range(n)]
+
+
+def test_btc_trend_gate_blocks_entry_in_bear_regime():
+    from app.strategies.market_filter import EXT_KEY
+
+    c = flat_then({300: (5.0, 50.0)})
+    gated = {**P, "btc_trend_len": 200}
+    up = build_strategy("vol_breakout", gated)
+    up.ext = {EXT_KEY: btc_points(320, 50_000, 10)}  # 一路漲：收盤 > SMA200
+    assert up.targets(c)[300] == "long"
+    down = build_strategy("vol_breakout", gated)
+    down.ext = {EXT_KEY: btc_points(320, 50_000, -10)}  # 一路跌：收盤 < SMA200
+    assert down.targets(c)[300] == "flat"
+    # 沒載入 BTC 資料：不進場
+    assert build_strategy("vol_breakout", gated).targets(c)[300] == "flat"
+    # 不開過濾就跟原本一樣
+    assert build_strategy("vol_breakout", P).targets(c)[300] == "long"
+
+
+def test_btc_trend_uses_only_closed_btc_bars():
+    from app.strategies.market_filter import btc_trend_at
+
+    c = [Candle(i * 300, 1, 1, 1, 1, 1) for i in range(5)]  # 5m K 棒，收盤在 300, 600, …
+    pts = [(300, 10.0), (600, 20.0), (1200, 30.0)]
+    got = btc_trend_at(pts, c, 1)
+    assert [g and g[0] for g in got] == [10.0, 20.0, 20.0, 30.0, 30.0]  # 收盤 900 時只看得到 600 那根
+    stale = btc_trend_at([(300, 10.0)], [Candle(40_000, 1, 1, 1, 1, 1), Candle(40_300, 1, 1, 1, 1, 1)], 1)
+    assert stale == [None, None]  # BTC 資料舊超過 8 小時
+
+
+def test_explain_shows_btc_condition():
+    from app.strategies.market_filter import EXT_KEY
+
+    s = build_strategy("vol_breakout", {**P, "btc_trend_len": 200})
+    s.ext = {EXT_KEY: btc_points(320, 50_000, -10)}
+    rows = s.explain(flat_then({300: (5.0, 50.0)})[:301])["groups"]["long_entry"]["conditions"]
+    assert rows[-1]["left"] == "BTC 4h 收盤" and rows[-1]["ok"] is False

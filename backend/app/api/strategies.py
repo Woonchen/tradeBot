@@ -17,6 +17,7 @@ from ..strategies import INTERVAL_SECONDS, REGISTRY, build_strategy
 from ..strategies.backtest import run_backtest
 from ..strategies.portfolio import Leg, run_portfolio
 from ..strategies.history import fetch_candles
+from ..strategies.market_filter import attach_btc
 from .deps import get_executor, require_user
 
 router = APIRouter(prefix="/api/strategies", tags=["strategies"], dependencies=[Depends(require_user)])
@@ -346,6 +347,8 @@ async def backtest(
     )
     recent = candles[-(n + warm):]
     recent_warm = max(0, len(recent) - n)  # 上市不久的幣，歷史不夠就少暖一點
+    if candles:
+        await attach_btc([strat], ex.market_data[body.market], candles[0].time)
     if len(recent) - recent_warm < 50:
         raise HTTPException(422, "歷史 K 線不足")
     sizing = _sizing(body, bot)
@@ -412,6 +415,8 @@ async def portfolio_backtest(
             await _attach(request, [strat], ticker)
             symbol = await ex.market_data[cfg.market].resolve_symbol(ticker)
             candles = await fetch_candles(ex.market_data[cfg.market], symbol, cfg.interval, body.bars + strat.warmup)
+            if candles:
+                await attach_btc([strat], ex.market_data[cfg.market], candles[0].time)
             warm = max(0, len(candles) - body.bars)
             if len(candles) - warm < 50:
                 raise HTTPException(422, f"「{cfg.name}」{ticker} 歷史 K 線不足")
@@ -519,6 +524,8 @@ async def sweep(
         if len(recent) - recent_warm < 50:
             raise HTTPException(422, "歷史 K 線不足")
         earlier = candles[-(2 * n + warm):-n] if body.compare_earlier and len(candles) >= 2 * n + warm else None
+        if candles:
+            await attach_btc(valid, ex.market_data[body.market], candles[0].time)
 
         def run_all():  # 在另一個執行緒跑，回測期間即時行情與策略執行不會卡住
             out = []
