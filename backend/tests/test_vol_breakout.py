@@ -116,3 +116,23 @@ def test_explain_shows_btc_condition():
     s.ext = {EXT_KEY: btc_points(320, 50_000, -10)}
     rows = s.explain(flat_then({300: (5.0, 50.0)})[:301])["groups"]["long_entry"]["conditions"]
     assert rows[-1]["left"] == "BTC 4h 收盤" and rows[-1]["ok"] is False
+
+
+def test_attach_btc_resolves_btc_and_loads_closes():
+    import asyncio
+
+    from app.strategies.market_filter import EXT_KEY, attach_btc
+
+    class FakeAdapter:
+        async def resolve_symbol(self, raw):
+            assert raw == "BTCUSDT"  # 跟策略的幣種寫法一樣，交易所才認得
+            return "BTC/USDT:USDT"
+
+        async def fetch_ohlcv(self, symbol, interval, limit, since=None):
+            if since > 1_000_000 * 1000:
+                return []
+            return [[t * 1000, 1, 1, 1, 100 + t // 14400, 1] for t in range(0, 14400 * 5, 14400)]
+
+    s = build_strategy("vol_breakout", {**P, "btc_trend_len": 200})
+    asyncio.run(attach_btc([s, build_strategy("vol_breakout", P)], FakeAdapter(), 0))
+    assert s.ext[EXT_KEY][:2] == [(14400, 100.0), (28800, 101.0)]  # (收盤時間, 收盤)

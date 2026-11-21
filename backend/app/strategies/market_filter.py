@@ -13,7 +13,7 @@ from .base import INTERVAL_SECONDS, Candle
 from .history import fetch_candles
 from .indicators import sma
 
-BTC = "BTC"
+BTC = "BTCUSDT"
 BTC_TF = "4h"
 EXT_KEY = "btc_4h"  # [(收盤時間, 收盤價)]
 MAX_AGE = 2 * INTERVAL_SECONDS[BTC_TF]  # 最新一根 BTC 比這根收盤舊超過 8 小時就當作沒有資料
