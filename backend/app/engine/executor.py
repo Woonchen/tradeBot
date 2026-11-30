@@ -7,6 +7,7 @@ import ccxt.async_support as ccxt
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ..config import settings
 from ..exchange.base import STABLES, ExchangeAdapter, OrderResult, UnknownSymbol, normalize_ticker
 from ..models import Order, Position, Signal, StrategyConfig, Trade, utcnow
 from ..services.event_bus import EventBus
@@ -68,6 +69,11 @@ class Executor:
         # 處理訊號（下單 → 寫入成交/帳本）期間持有；同步程序也要拿這把鎖才能比對交易所部位，
         # 否則會在「交易所已成交、帳本還沒寫入」的空檔誤判部位不一致
         self.ledger_lock = asyncio.Lock()
+        # 開倉／加碼用限價單（見 config.py 的 entry_order_type）
+        self.entry_order_type = settings.entry_order_type
+        self.entry_limit_slip_bps = settings.entry_limit_slip_bps
+        self.entry_limit_wait_seconds = settings.entry_limit_wait_seconds
+        self.limit_poll_seconds = 2.0
 
     # ------------------------------------------------------------------ 進件
     async def submit(
@@ -420,18 +426,31 @@ class Executor:
         self, s: AsyncSession, sig: Signal, adapter: ExchangeAdapter, symbol: str, side: str, qty: float,
         *, intent: str, reduce_only: bool = False, leverage: int | None = None,
     ) -> Trade | None:
+        # 開倉／加碼用限價單：急跌後的市價買單在 Demo 盤平均比真實市場貴 14～41 bp（2026-11-30 的成交分析），
+        # 改成以真實市場價格掛限價、等一段時間沒成交就撤單不追價。平倉、減碼一律市價，確保出得去
+        limit = ref = None
+        if (self.entry_order_type == "limit" and adapter.supports_limit and not reduce_only
+                and intent.startswith(("open", "add"))):
+            ref = await self.market_data.get(adapter.market, adapter).fetch_price(symbol)
+            slip = self.entry_limit_slip_bps / 1e4
+            limit = ref * (1 + slip) if side == "buy" else ref * (1 - slip)
         order = Order(
             signal_id=sig.id, client_order_id=f"tb{sig.id}x{uuid.uuid4().hex[:16]}", symbol=symbol,
             market=adapter.market, side=side, qty=qty, reduce_only=reduce_only, intent=intent, leverage=leverage,
+            type="limit" if limit else "market",
         )
         s.add(order)
         await s.commit()
+        kind = f"限價單（{limit:.6g}，真實市場 {ref:.6g}）" if limit else "市價單"
         await self.bus.emit(
             "order_update", order.to_dict(), category="order", signal_id=sig.id, order_id=order.id,
-            message=f"送出市價單 #{order.id}：{INTENT_ZH[intent]} {SIDE_ZH[side]} {qty} {symbol}",
+            message=f"送出{kind} #{order.id}：{INTENT_ZH[intent]} {SIDE_ZH[side]} {qty} {symbol}",
         )
         try:
-            res = await adapter.create_market_order(symbol, side, qty, order.client_order_id, reduce_only)
+            if limit:
+                res = await adapter.create_limit_order(symbol, side, qty, limit, order.client_order_id)
+            else:
+                res = await adapter.create_market_order(symbol, side, qty, order.client_order_id, reduce_only)
         except ccxt.NetworkError as e:
             # 連線問題（逾時、交易所暫時無法服務）：單子可能其實有送到。標成 unknown、訊號記為 failed，
             # 策略的補救程序會先確認交易所上沒有部位才重試（見 workers/strategy_runner.py 的 reconcile）
@@ -452,8 +471,39 @@ class Executor:
             raise Reject(f"交易所拒絕下單：{e}")
 
         order.exchange_order_id = res.exchange_order_id
-        res = await self._wait_fill(adapter, symbol, res)
+        if limit:
+            # 先記下交易所訂單編號：等待途中出錯時，訂單同步程序還找得到這張單
+            order.status = "open"
+            await s.commit()
+            res = await self._wait_limit(adapter, symbol, res)
+            if res.filled_qty <= 0:
+                order.status, order.filled_qty = "canceled", 0
+                await s.commit()
+                msg = (f"限價單 #{order.id} {self.entry_limit_wait_seconds} 秒內沒有成交（限價 {limit:.6g}，"
+                       f"真實市場 {ref:.6g}），已撤單，不追價")
+                await self.bus.emit("order_update", order.to_dict(), level="warn", category="order",
+                                    signal_id=sig.id, order_id=order.id, message=msg)
+                raise Reject(msg)
+        else:
+            res = await self._wait_fill(adapter, symbol, res)
         return await self.record_fill(s, adapter, order, res)
+
+    async def _wait_limit(self, adapter: ExchangeAdapter, symbol: str, res: OrderResult) -> OrderResult:
+        """等限價單成交；時間到還掛著就撤單（已成交的部分照樣入帳）。"""
+        polls = max(1, round(self.entry_limit_wait_seconds / self.limit_poll_seconds))
+        try:
+            for _ in range(polls):
+                if res.status != "open":
+                    break
+                await asyncio.sleep(self.limit_poll_seconds)
+                res = await adapter.fetch_order(symbol, res.exchange_order_id)
+        except ccxt.BaseError:
+            # 查單失敗也要撤單，不能留一張掛著的單在交易所之後才成交
+            log.warning("limit order %s poll failed, cancelling", res.exchange_order_id, exc_info=True)
+            return await adapter.cancel_order(symbol, res.exchange_order_id)
+        if res.status == "open":
+            res = await adapter.cancel_order(symbol, res.exchange_order_id)
+        return res
 
     async def _wait_fill(self, adapter: ExchangeAdapter, symbol: str, res: OrderResult) -> OrderResult:
         for _ in range(5):

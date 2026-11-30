@@ -36,6 +36,23 @@ class PaperAdapter(ExchangeAdapter):
         self._orders[result.exchange_order_id] = result
         return result
 
+    supports_limit = True
+
+    async def create_limit_order(self, symbol, side, qty, price, client_order_id):
+        """模擬：現價已經比限價好就立刻用現價成交，否則直接視為沒成交（不模擬掛單排隊）。"""
+        now = await self.fetch_price(symbol)
+        oid = f"paper-{uuid.uuid4().hex[:12]}"
+        if (now <= price) if side == "buy" else (now >= price):
+            fee_rate = 0.001 if self.market == "spot" else 0.0004
+            result = OrderResult(oid, "filled", qty, now, qty * now * fee_rate, "USDT")
+        else:
+            result = OrderResult(oid, "canceled", 0.0, None)
+        self._orders[oid] = result
+        return result
+
+    async def cancel_order(self, symbol, exchange_order_id):
+        return self._orders[exchange_order_id]
+
     async def fetch_order(self, symbol, exchange_order_id):
         return self._orders[exchange_order_id]
 

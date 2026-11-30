@@ -55,6 +55,24 @@ class BinanceAdapter(ExchangeAdapter):
         o = await self.ex.create_order(symbol, "market", side, qty, None, params)
         return self._to_result(o, symbol)
 
+    supports_limit = True
+
+    async def create_limit_order(self, symbol, side, qty, price, client_order_id):
+        await self.ensure_loaded()
+        params: dict = {"clientOrderId": client_order_id, "timeInForce": "GTC"}
+        if self.market == "futures":
+            params["newOrderRespType"] = "RESULT"
+        px = float(self.ex.price_to_precision(symbol, price))
+        o = await self.ex.create_order(symbol, "limit", side, qty, px, params)
+        return self._to_result(o, symbol)
+
+    async def cancel_order(self, symbol, exchange_order_id):
+        try:
+            await self.ex.cancel_order(exchange_order_id, symbol)
+        except ccxt.OrderNotFound:  # 撤單前剛好全部成交了
+            pass
+        return await self.fetch_order(symbol, exchange_order_id)
+
     async def fetch_order(self, symbol, exchange_order_id):
         o = await self.ex.fetch_order(exchange_order_id, symbol)
         return self._to_result(o, symbol)

@@ -28,6 +28,12 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
 
+    # 開倉／加碼的下單方式。limit：以真實市場價格 ± entry_limit_slip_bps 掛限價單，
+    # entry_limit_wait_seconds 秒內沒成交的部分撤單、不追價；平倉一律市價
+    entry_order_type: Literal["limit", "market"] = "limit"
+    entry_limit_slip_bps: float = 15
+    entry_limit_wait_seconds: int = 30
+
     balance_sync_seconds: int = 60
     position_sync_seconds: int = 15
     order_sync_seconds: int = 20

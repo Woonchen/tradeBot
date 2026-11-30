@@ -154,6 +154,18 @@ class ExchangeAdapter(ABC):
         self, symbol: str, side: str, qty: float, client_order_id: str, reduce_only: bool = False
     ) -> OrderResult: ...
 
+    # 有實作 create_limit_order / cancel_order 的 adapter 設成 True，開倉才會改用限價單
+    supports_limit = False
+
+    async def create_limit_order(
+        self, symbol: str, side: str, qty: float, price: float, client_order_id: str
+    ) -> OrderResult:
+        raise NotImplementedError
+
+    async def cancel_order(self, symbol: str, exchange_order_id: str) -> OrderResult:
+        """撤單後回傳訂單的最終狀態（撤單前已成交的部分在 filled_qty）。"""
+        raise NotImplementedError
+
     @abstractmethod
     async def fetch_order(self, symbol: str, exchange_order_id: str) -> OrderResult: ...
 
