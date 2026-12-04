@@ -12,12 +12,13 @@ const ChartPage = lazy(() => import("./pages/ChartPage").then((m) => ({ default:
 const Strategies = lazy(() => import("./pages/Strategies").then((m) => ({ default: m.Strategies })));
 const PositionsPage = lazy(() => import("./pages/Positions").then((m) => ({ default: m.PositionsPage })));
 const Wallet = lazy(() => import("./pages/Wallet").then((m) => ({ default: m.Wallet })));
+const News = lazy(() => import("./pages/News").then((m) => ({ default: m.News })));
 const Activity = lazy(() => import("./pages/Activity").then((m) => ({ default: m.Activity })));
 const Settings = lazy(() => import("./pages/Settings").then((m) => ({ default: m.Settings })));
 
 const NAV = [
   ["/", "總覽"], ["/chart", "K 線圖"], ["/strategies", "策略"], ["/positions", "倉位"], ["/wallet", "錢包"],
-  ["/activity", "操作軌跡"], ["/settings", "設定"],
+  ["/news", "新聞"], ["/activity", "操作軌跡"], ["/settings", "設定"],
 ];
 
 /** 側邊欄常駐顯示目前的帳戶；正式帳戶用醒目的紅色，避免忘記正在用真錢。 */
@@ -53,6 +54,7 @@ function Shell() {
           <Route path="/strategies" element={<Strategies />} />
           <Route path="/positions" element={<PositionsPage />} />
           <Route path="/wallet" element={<Wallet />} />
+          <Route path="/news" element={<News />} />
           <Route path="/activity" element={<Activity />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="*" element={<Navigate to="/" />} />

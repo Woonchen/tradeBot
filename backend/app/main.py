@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from .api import auth, bot, history, market, portfolio, sentiment, strategies, webhook, ws
+from .api import auth, bot, history, market, news, portfolio, sentiment, strategies, webhook, ws
 from .api.totp import decode_secret
 from . import migrate
 from .config import settings
@@ -14,6 +14,7 @@ from .engine.risk import load_bot_settings
 from .exchange.factory import build_adapters, build_market_data
 from .services.event_bus import EventBus
 from .services.market_stream import MarketHub
+from .services.news import NewsCollector
 from .services.sentiment import Sentiment, tracked_tickers
 from .workers.strategy_runner import StrategyRunner
 from .workers.sync import SyncWorkers, every
@@ -57,6 +58,8 @@ async def lifespan(app: FastAPI):
     app.state.executor = executor
     app.state.hub = hub
     app.state.strategy_runner = runner
+    news_collector = NewsCollector(SessionLocal, bus=bus)
+    app.state.news = news_collector
 
     mode = "Paper 模擬" if settings.execution_mode == "paper" else ("Binance Demo" if settings.testnet else "Binance 正式帳戶")
     await bus.emit("log", category="system", message=f"系統啟動，執行模式：{mode}")
@@ -68,6 +71,8 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(runner.run()),
         # 市場情緒：每小時更新恐懼貪婪、資金費率，並記錄 Binance 只保留 30 天的合約數據
         asyncio.create_task(every(3600, lambda: _refresh_sentiment(sentiment), "sentiment")),
+        # 新聞：交易所公告、媒體 RSS，只收集不下單（見 services/news.py）
+        asyncio.create_task(news_collector.run()),
     ]
     try:
         yield
@@ -77,6 +82,7 @@ async def lifespan(app: FastAPI):
         for a in {*adapters.values(), *executor.market_data.values()}:
             await a.close()
         await sentiment.close()
+        await news_collector.close()
         await engine.dispose()
 
 
@@ -88,7 +94,7 @@ async def _refresh_sentiment(sentiment: Sentiment):
 app = FastAPI(title="TradeBot", lifespan=lifespan)
 for r in (
     auth.router, webhook.router, market.router, history.router, portfolio.router, bot.router,
-    strategies.router, sentiment.router, ws.router,
+    strategies.router, sentiment.router, news.router, ws.router,
 ):
     app.include_router(r)
 

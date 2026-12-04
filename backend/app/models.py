@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, false
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -277,3 +277,27 @@ class MarketMetric(Base):
     metric: Mapped[str] = mapped_column(String(20), primary_key=True)
     ts: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     value: Mapped[float] = mapped_column(Float)
+
+
+# ---------------------------------------------------------------------------- 新聞
+class NewsItem(Base):
+    """新聞收集器（services/news.py）收到的每一則：交易所公告、加密貨幣媒體的 RSS。
+
+    received_at 是我們第一次看到的時間，published_at 是來源標示的發布時間，兩者相減就是這個來源對我們的延遲。
+    之後拿來做事件研究：哪一類新聞出現後幾分鐘到幾小時，價格反應是否穩定。
+    """
+
+    __tablename__ = "news_items"
+    __table_args__ = (UniqueConstraint("source", "source_id", name="uq_news_source_item"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(String(20), index=True)  # binance / okx / bybit / coindesk / ...
+    source_id: Mapped[str] = mapped_column(String(300))  # 來源裡的編號或網址（判斷是不是同一則）
+    category: Mapped[str | None] = mapped_column(String(40))  # 上幣 / 下架 / 新聞 / 維護 / ...
+    title: Mapped[str] = mapped_column(Text)
+    url: Mapped[str | None] = mapped_column(Text)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    # 第一次抓這個來源時就已經在的舊文章：收到時間不代表延遲，研究時要排除
+    backfill: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    coins: Mapped[list] = mapped_column(JSON, default=list)  # 標題提到的幣，例如 ["BTC", "MON"]

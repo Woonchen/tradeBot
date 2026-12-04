@@ -12,6 +12,7 @@ const INVALIDATE: Record<string, string[][]> = {
   bot: [["bot"], ["activity"]],
   strategy: [["strategies"], ["activity"]],
   log: [["activity"]],
+  news: [["news"], ["activity"]],
 };
 
 /** 登入後建立即時連線，收到事件就讓對應的資料自動更新；斷線會自動重連。 */
