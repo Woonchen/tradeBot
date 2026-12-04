@@ -30,7 +30,7 @@ export function Strategies() {
   const labelOf = (key: string) => catalog.data.find((c) => c.key === key)?.label ?? key;
   const newDraft = (): Draft => {
     const first = catalog.data[0];
-    return { name: autoName(first.label, "1h"), strategy: first.key, symbols: ["BTCUSDT"], market: "futures", interval: "1h", params: defaults(first), enabled: false, enter_on_enable: false, ...NO_ORDER, ...NO_PYRAMID };
+    return { name: autoName(first.label, "1h"), strategy: first.key, symbols: ["BTCUSDT"], market: "futures", interval: "1h", params: defaults(first), enabled: false, enter_on_enable: false, macro_blackout: false, ...NO_ORDER, ...NO_PYRAMID };
   };
 
   return (

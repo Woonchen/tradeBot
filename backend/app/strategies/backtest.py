@@ -17,6 +17,8 @@
 - 波動目標（size_mode="vol"，size_value = 目標年化波動 %）：部位價值 = 權益 × 權重（見 engine/sizing.py 的 vol_weight，
   n_coins = 策略的幣數）。持倉中每根開盤用前一根收盤的權重重算，目標數量跟目前差超過 VOL_BAND 就加碼／減碼
   （減碼的損益先入帳，算在這筆交易裡）
+- 總經避開（macro_blackout=True，見 engine/macro.py）：CPI／非農公布前 30 分鐘平倉、公布後 1 小時內不進場不加碼，
+  窗口裡出現的進場訊號直接略過（跟即時執行一樣）
 - warmup > 0 時，前 warmup 根只用來計算指標，不交易也不計入結果；回測起點就像那一刻啟用策略：
   當下的判斷只記下來，要等判斷「改變」才進場（跟實際啟用一樣，不會一開始就追進既有的部位）；
   follow_initial=True 時（對應策略的「啟用時立即依目前判斷進場」）起點就照當下判斷進場
@@ -24,6 +26,7 @@
 
 from dataclasses import dataclass, field
 
+from ..engine.macro import apply_blackout, blackout_event
 from ..engine.sizing import VOL_BAND, protection_prices, vol_weights
 from .indicators import atr
 from .base import Candle, Strategy, for_market
@@ -55,15 +58,18 @@ def run_backtest(
     pyramid_max: int = 0,
     pyramid_frac: float = 0.5,
     n_coins: int = 1,
+    macro_blackout: bool = False,
 ) -> BacktestResult:
     """funding：[(結算時間秒, 每 8 小時費率 %)]，依時間排序；只用在合約。"""
     if fee_rate is None:
         fee_rate = 0.001 if market == "spot" else 0.0004
     lev = max(leverage, 1) if market == "futures" else 1
     targets = [for_market(t, market) for t in strategy.targets(candles)]
+    sec0 = candles[1].time - candles[0].time if len(candles) > 1 else 0
+    if macro_blackout and sec0:
+        targets = apply_blackout(targets, [c.time for c in candles], sec0)
     atrs = atr([c.high for c in candles], [c.low for c in candles], [c.close for c in candles], 14) if pyramid_atr > 0 else []
     vol = size_mode == "vol"
-    sec0 = candles[1].time - candles[0].time if len(candles) > 1 else 0
     weights = vol_weights([c.close for c in candles], sec0, size_value, n_coins) if vol else []
     if warmup > 0:
         warmup = min(warmup, len(candles) - 1)
@@ -210,6 +216,8 @@ def run_backtest(
                 and atrs[i] is not None):
             d = 1 if side == "long" else -1
             pending_add = d * (c.close - fills[-1]["price"]) >= pyramid_atr * atrs[i]
+            if pending_add and macro_blackout and blackout_event(c.time + sec):  # 加碼在下一根開盤執行
+                pending_add = False
 
     if side != "flat":  # 最後一根收盤時強制平倉，方便統計
         close_at(candles[-1].close, candles[-1].time, "end")

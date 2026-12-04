@@ -56,6 +56,8 @@ class StrategyBody(PyramidFields):
     params: dict = {}
     enabled: bool = False
     enter_on_enable: bool = False  # 啟用後第一次判斷就照目前判斷進場
+    # CPI／非農公布前 30 分鐘平倉、公布後 1 小時內不進場（見 engine/macro.py）；沒送 = 新增時關、修改時維持原本的設定
+    macro_blackout: bool | None = None
     # 這個策略自己的下單規則；None = 沿用「設定」頁（限制跟設定頁一樣）
     size_mode: Literal["fixed", "percent", "equity", "vol"] | None = None  # vol = 波動目標，size_value 是目標年化波動 %
     size_value: float | None = Field(None, gt=0)
@@ -84,6 +86,7 @@ class BacktestBody(PyramidFields):
     params: dict = {}
     bars: int = Field(1000, ge=50, le=20000)
     enter_on_enable: bool = False  # 回測起點就照當下判斷進場（對應策略的同名設定）
+    macro_blackout: bool = False  # 照策略的「總經避開」設定回測
     compare_earlier: bool = False  # 同時回測緊接在前、一樣長的期間（驗證策略不是只適合最近的行情）
     n_coins: int = Field(1, ge=1, le=50)  # 策略套用到幾個幣（波動目標的權重要除以幣數）
     size_mode: Literal["fixed", "percent", "equity", "vol"] | None = None
@@ -201,6 +204,8 @@ async def list_configs(s: AsyncSession = Depends(get_session)):
 async def create_config(body: StrategyBody, s: AsyncSession = Depends(get_session), ex: Executor = Depends(get_executor)):
     await _validate_config(body, ex)
     await _check_shared_symbols(s, body)
+    if body.macro_blackout is None:
+        body.macro_blackout = False
     cfg = StrategyConfig(**body.model_dump(), states={})
     if cfg.enabled:
         cfg.enabled_at = utcnow()
@@ -222,10 +227,12 @@ async def update_config(
         raise HTTPException(404)
     await _validate_config(body, ex)
     await _check_shared_symbols(s, body, config_id)
+    if body.macro_blackout is None:
+        body.macro_blackout = cfg.macro_blackout
     # 只改名稱、開關、幣種或下單金額不算改了判斷邏輯，不必重新開始觀察（新加的幣從頭觀察，其他幣照舊）
     changed_logic = any(
         getattr(cfg, k) != v
-        for k, v in body.model_dump(exclude={"name", "enabled", "symbols", *ORDER_FIELDS, *PYRAMID_FIELDS}).items()
+        for k, v in body.model_dump(exclude={"name", "enabled", "symbols", "macro_blackout", *ORDER_FIELDS, *PYRAMID_FIELDS}).items()
     )
     turned_on = body.enabled and not cfg.enabled
     changes = describe_changes(cfg, body)
@@ -253,11 +260,13 @@ CHANGE_LABELS = {
     "interval": "週期", "params": "參數", "enter_on_enable": "啟用時立即進場", "size_mode": "金額方式",
     "size_value": "金額", "leverage": "槓桿", "stop_loss_pct": "停損", "take_profit_pct": "停利",
     "pyramid_atr": "加碼間距", "pyramid_max": "加碼次數", "pyramid_frac": "加碼份量",
+    "macro_blackout": "CPI／非農避開",
 }
 _WORDS = {
     "market": {"spot": "現貨", "futures": "合約"},
     "size_mode": {"fixed": "固定金額", "percent": "可用資金 %", "equity": "總權益 %", "vol": "波動目標"},
     "enabled": {True: "啟用", False: "停用"}, "enter_on_enable": {True: "開", False: "關"},
+    "macro_blackout": {True: "開", False: "關"},
 }
 
 
@@ -352,7 +361,8 @@ async def backtest(
     if len(recent) - recent_warm < 50:
         raise HTTPException(422, "歷史 K 線不足")
     sizing = _sizing(body, bot)
-    follow = {"follow_initial": body.enter_on_enable, **await _funding(request, body.market, body.symbol)}
+    follow = {"follow_initial": body.enter_on_enable, "macro_blackout": body.macro_blackout,
+              **await _funding(request, body.market, body.symbol)}
     res = run_backtest(strat, recent, warmup=recent_warm, **sizing, **follow, **body.pyramid_kwargs())
     earlier = None
     if body.compare_earlier and len(candles) >= 2 * n + warm:
@@ -428,7 +438,8 @@ async def portfolio_backtest(
             res = run_backtest(
                 strat, candles, market=cfg.market, size_mode="fixed", size_value=1, leverage=1, start_equity=1e9,
                 warmup=warm, stop_loss_pct=rules.stop_loss_pct, take_profit_pct=rules.take_profit_pct,
-                follow_initial=cfg.enter_on_enable, **await _funding(request, cfg.market, ticker),
+                follow_initial=cfg.enter_on_enable, macro_blackout=cfg.macro_blackout,
+                **await _funding(request, cfg.market, ticker),
                 **_pyramid(cfg),
             )
             weights = None
@@ -516,7 +527,8 @@ async def sweep(
     async with _sweep_lock:
         bot = await load_bot_settings(s)
         sizing = _sizing(body, bot)
-        follow = {"follow_initial": body.enter_on_enable, **await _funding(request, body.market, body.symbol)}
+        follow = {"follow_initial": body.enter_on_enable, "macro_blackout": body.macro_blackout,
+              **await _funding(request, body.market, body.symbol)}
         n, warm = body.bars, max(st.warmup for st in valid)
         candles = await fetch_candles(ex.market_data[body.market], symbol, body.interval, n * (2 if body.compare_earlier else 1) + warm)
         recent = candles[-(n + warm):]

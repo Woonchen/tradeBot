@@ -46,18 +46,19 @@ export function orderSummary(c: StrategyConfig, bot: BotSettings | undefined): s
   const parts = [`${size}${c.market === "futures" ? ` × ${lev} 倍` : ""}`, sl ? `停損 ${fmtNum(sl, 0)}%` : "不設停損"];
   if (tp) parts.push(`停利 ${fmtNum(tp, 0)}%`);
   if (c.pyramid_atr !== null) parts.push(`加碼 ${c.pyramid_atr} ATR × ${c.pyramid_frac} 份 × ${c.pyramid_max} 次`);
+  if (c.macro_blackout) parts.push("CPI／非農避開");
   return (hasOrder(c) ? "" : "照設定頁：") + parts.join("｜");
 }
 
 export type Draft = OrderRules & Pyramid & {
   id?: number; name: string; strategy: string; symbols: string[]; market: Market; interval: string;
-  params: Record<string, any>; enabled: boolean; enter_on_enable: boolean;
+  params: Record<string, any>; enabled: boolean; enter_on_enable: boolean; macro_blackout: boolean;
 };
 
 /** 編輯表單的初始值（從既有策略） */
 export const draftOf = (c: StrategyConfig): Draft => ({
   id: c.id, name: c.name, strategy: c.strategy, symbols: c.symbols, market: c.market, interval: c.interval, params: c.params,
-  enabled: c.enabled, enter_on_enable: c.enter_on_enable, ...pickOrder(c), ...pickPyramid(c),
+  enabled: c.enabled, enter_on_enable: c.enter_on_enable, macro_blackout: c.macro_blackout, ...pickOrder(c), ...pickPyramid(c),
 });
 
 export const autoName = (label: string, interval: string) => `${label.split(/[（ ]/)[0]} ${interval}`;

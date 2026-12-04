@@ -26,6 +26,7 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
       body: JSON.stringify({
         strategy: d.strategy, symbol: btSymbol, market: d.market, interval: d.interval,
         params: cleanParams(info, d.params, d.market), bars, compare_earlier: req.compare, enter_on_enable: d.enter_on_enable,
+        macro_blackout: d.macro_blackout,
         n_coins: Math.max(d.symbols.length, 1),
         ...(sizing ?? orderBody(d)), // 沒有另外自訂時，回測用這個策略的下單規則
         ...pyramidBody(d),
@@ -180,6 +181,14 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
           （關閉：啟用後只記下判斷，等判斷改變才下單。打開：第一次判斷是多單或空單就直接進場；已在啟用中的策略改這個設定並儲存，也會重新判斷並進場）
         </span>
       </label>
+      <label className="check" style={{ marginTop: 8 }}>
+        <input type="checkbox" checked={d.macro_blackout} onChange={(e) => set("macro_blackout", e.target.checked)} />
+        CPI／非農公布前後不持倉
+        <span className="muted" style={{ fontSize: 12 }}>
+          （美東 08:30 公布：前 30 分鐘平掉這個策略的部位，公布後 1 小時內不進場、不加碼；這段時間出現的進場訊號直接略過。
+          回測也照這個規則。研究：現行三個策略合起來各段都不輸不避開，2024-07 之後年化 +122% → +140%、回撤 29.5% → 27.9%）
+        </span>
+      </label>
       <div className="bt-panel">
         <h2 style={{ margin: 0 }}>回測</h2>
         <div className="form-grid">
@@ -205,7 +214,7 @@ export function Editor({ catalog, initial, onDone }: { catalog: StrategyInfo[]; 
             {!sizing && eff && (
               <small>
                 {sizeText(eff.size_mode, eff.size_value)}
-                {d.market === "futures" && ` × ${eff.leverage} 倍槓桿`}{protectionText(eff.stop_loss_pct, eff.take_profit_pct)}{pyramidText(d)}，起始 10,000 USDT
+                {d.market === "futures" && ` × ${eff.leverage} 倍槓桿`}{protectionText(eff.stop_loss_pct, eff.take_profit_pct)}{pyramidText(d)}{d.macro_blackout ? "；CPI／非農公布前後不持倉" : ""}，起始 10,000 USDT
               </small>
             )}
           </label>

@@ -10,6 +10,7 @@ import time
 from sqlalchemy import select
 
 from ..engine.executor import Executor, get_open_position, open_positions
+from ..engine.macro import blackout_event, calendar_ends_soon, event_label
 from ..engine.performance import owner_of
 from ..engine.risk import load_bot_settings
 from ..engine.sizing import VOL_BAND, VOL_LOOKBACK, vol_weight
@@ -40,6 +41,7 @@ class StrategyRunner:
         self._retries: dict[tuple, int] = {}  # 同一件事補送了幾次（重啟後歸零）
         # 每個（策略, 幣）最後一根 K 棒各條件的狀態（給「策略狀態」顯示）
         self.checks: dict[tuple[int, str], dict] = {}
+        self._calendar_warned: float = 0.0  # 上次提醒「CPI／非農行事曆快用完」的時間
 
     def reset(self, config_id: int):
         """設定改變後立刻重新評估；拿掉的幣不再顯示條件狀態。"""
@@ -60,9 +62,22 @@ class StrategyRunner:
         async with self.ex.sf() as s:
             configs = (await s.scalars(select(StrategyConfig).where(StrategyConfig.enabled.is_(True)))).all()
         now = time.time()
+        if any(c.macro_blackout for c in configs) and calendar_ends_soon(now) and now - self._calendar_warned > 86400:
+            self._calendar_warned = now
+            await self.bus.emit(
+                "strategy", None, level="warn", category="system", notify=True,
+                message="CPI／非農公布日行事曆快用完了（engine/macro.py），請把 BLS 下一年的公布日加進去，"
+                "否則「CPI／非農避開」之後不會生效",
+            )
+        in_blackout = blackout_event(now) is not None
         for cfg in configs:
             for ticker in cfg.symbols:
                 key = (cfg.id, ticker)
+                if cfg.macro_blackout and in_blackout:
+                    try:
+                        await self._macro_exit(cfg, ticker)
+                    except Exception:
+                        log.exception("strategy %s %s macro exit failed", cfg.id, ticker)
                 if now >= self._next_check.get(key, 0):
                     await self.evaluate(cfg.id, ticker)
                 if now >= self._next_reconcile.get(key, 0):
@@ -153,6 +168,15 @@ class StrategyRunner:
                 await self._maybe_resize(cfg, ticker, symbol, candles, target)
                 return
         if target != prev:
+            ev = blackout_event(time.time()) if cfg.macro_blackout and target != "flat" else None
+            if ev is not None:
+                # 窗口裡的進場訊號直接略過；判斷已經記下來，之後要等判斷再改變才會進場（跟回測一樣）
+                await self.bus.emit(
+                    "strategy", cfg.to_dict(), category="signal",
+                    message=f"策略「{cfg.name}」{ticker} 判斷轉為 {target}，但在{event_label(ev)}公布前後的避開時段，"
+                    "略過這次進場",
+                )
+                return
             if target == "flat":
                 # 策略啟用時不會跟著進場，之後判斷轉回空手時帳上可能根本沒有部位，送出去也只會被拒絕
                 async with self.ex.sf() as s:
@@ -187,6 +211,8 @@ class StrategyRunner:
     async def _maybe_add(self, cfg: StrategyConfig, ticker: str, symbol: str, candles, target: str):
         """加碼：判斷沒變、這個策略的部位往有利方向比最後一次成交多走 pyramid_atr 個 ATR，就加一份。"""
         if cfg.pyramid_atr is None or target == "flat":
+            return
+        if cfg.macro_blackout and blackout_event(time.time()):
             return
         async with self.ex.sf() as s:
             pos = await get_open_position(s, symbol, cfg.market, cfg.id)
@@ -243,6 +269,47 @@ class StrategyRunner:
             dedupe_key=f"strategy:{cfg.id}:{ticker}:{bar.time}:resize",
         )
 
+    async def _macro_exit(self, cfg: StrategyConfig, ticker: str):
+        """CPI／非農公布前 30 分鐘到公布後 1 小時：這個策略在這個幣有部位就平倉（失敗最多補 MAX_RETRIES 次）。
+
+        策略的判斷不變，所以之後不會自己再進場：要等判斷改變（例如轉空手再轉多）才會進場，跟回測一樣。
+        """
+        ev = blackout_event(time.time())
+        adapter = self.ex.adapters.get(cfg.market)
+        if ev is None or adapter is None:
+            return
+        symbol = await adapter.resolve_symbol(ticker)
+        async with self.ex.sf() as s:
+            pos = await get_open_position(s, symbol, cfg.market, cfg.id)
+            if pos is None or owner_of(await opening_signal(s, pos.id)) != ("strategy", cfg.id):
+                return
+            last = await last_signal(s, cfg.id, ticker)
+            if last is not None and last.status == "accepted":  # 還在處理中
+                return
+            side = pos.side
+        key = (cfg.id, "macro", ticker, ev[0])
+        n = self._retries.get(key, 0) + 1
+        self._retries[key] = n
+        if n > MAX_RETRIES:
+            if n == MAX_RETRIES + 1:
+                await self.bus.emit(
+                    "strategy", cfg.to_dict(), level="error", category="system", notify=True,
+                    message=f"策略「{cfg.name}」{ticker} 在{event_label(ev)}公布前平倉，補送 {MAX_RETRIES} 次仍未成功，請手動處理",
+                )
+            return
+        await self.bus.emit(
+            "strategy", cfg.to_dict(), level="warn" if n > 1 else "info", category="signal",
+            message=f"策略「{cfg.name}」{ticker} {event_label(ev)}即將公布，平掉 {side} 部位，公布後 1 小時內不進場"
+            + (f"（第 {n} 次）" if n > 1 else ""),
+        )
+        await self.ex.submit(
+            source="strategy", strategy=cfg.name, ticker=ticker, market=cfg.market, action="flat", target="flat",
+            raw={"strategy_id": cfg.id, "strategy": cfg.strategy, "symbol": ticker, "interval": cfg.interval,
+                 "bar_time": cfg.state(ticker).get("bar_time"), "from": side, "to": "flat",
+                 "macro": ev[1], "event_time": ev[0]},
+            dedupe_key=f"strategy:{cfg.id}:{ticker}:macro{ev[0]}:{n}",
+        )
+
     # ------------------------------------------------------------ 判斷和持倉不一致時補救
     async def reconcile(self, config_id: int, ticker: str | None = None):
         """策略只在判斷「改變」時送一次訊號；那次沒成功時，在這裡補救：
@@ -281,6 +348,8 @@ class StrategyRunner:
                        "bar_time": cfg.state(ticker).get("bar_time"), "from": pos.side, "to": "flat", "reconcile": True}
             else:
                 if last is None or last.status != "failed" or last.target != target:
+                    return
+                if cfg.macro_blackout and blackout_event(time.time()):  # 避開時段不補開倉，等窗口過了再補
                     return
                 if pos is not None and pos.side == target:
                     return

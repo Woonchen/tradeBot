@@ -124,6 +124,8 @@ export interface StrategyConfig {
   size_mode: SizeMode | null; size_value: number | null; leverage: number | null;
   /** 加碼：每往有利方向走 pyramid_atr 個 ATR 加一份（首筆 × pyramid_frac），最多 pyramid_max 次；null = 不加碼 */
   pyramid_atr: number | null; pyramid_max: number | null; pyramid_frac: number | null;
+  /** CPI／非農公布前 30 分鐘平倉、公布後 1 小時內不進場 */
+  macro_blackout: boolean;
   stop_loss_pct: number | null; take_profit_pct: number | null;
   last_run_at: string | null; last_error: string | null; created_at: string;
   /** 最近一次啟用（或啟用中改了設定）的時間 */

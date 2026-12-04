@@ -221,6 +221,8 @@ class StrategyConfig(Base):
     pyramid_atr: Mapped[float | None] = mapped_column(Float)
     pyramid_max: Mapped[int | None] = mapped_column(Integer)
     pyramid_frac: Mapped[float | None] = mapped_column(Float)
+    # 總經避開：CPI／非農公布前 30 分鐘平掉這個策略的部位、公布後 1 小時內不進場（見 engine/macro.py）
+    macro_blackout: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     # 每個幣的執行狀態：{"BTCUSDT": {"target": "long", "bar_time": 1700000000, "error": None}}
     # target = 最後一根處理過的 K 棒（bar_time）當時的判斷；沒有這個幣 = 還沒判斷過
     states: Mapped[dict] = mapped_column(JSON, default=dict)
